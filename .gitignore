@@ -1,0 +1,36 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Secrets & local env (BOOT-12)
+.env
+.env.*
+!.env.example
+
+# MERLIN local runtime & private data (INV-2 / NFR-9)
+playbooks/
+.merlin_trash/
+*.db
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+artifacts/
+screenshots/
+
+# Node / Web / Mobile (Stage 5)
+node_modules/
+dist/
+build/
+
+# OS / Editor
+Thumbs.db
+.DS_Store
+.vscode/*
+!.vscode/settings.json
+!.vscode/extensions.json
