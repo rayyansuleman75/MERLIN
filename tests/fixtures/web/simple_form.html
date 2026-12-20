@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>MERLIN Test Portal</title>
+</head>
+<body>
+  <h1>Payment & Registration Portal</h1>
+  <form id="login-form" action="/submit" method="post">
+    <div>
+      <label for="username">Account Number</label>
+      <input type="text" id="username" name="account" value="" required>
+    </div>
+    <div>
+      <label for="bank">Bank</label>
+      <select id="bank" name="bank">
+        <option value="HBL">HBL</option>
+        <option value="Meezan">Meezan</option>
+        <option value="UBL">UBL</option>
+      </select>
+    </div>
+    <div>
+      <label for="amount">Amount (PKR)</label>
+      <input type="text" id="amount" name="amount" value="">
+    </div>
+    <div>
+      <label for="password">Security PIN</label>
+      <input type="password" id="password" name="pin" value="9999">
+    </div>
+    <div>
+      <label>
+        <input type="checkbox" id="terms" name="terms" checked>
+        Accept Terms & Conditions
+      </label>
+    </div>
+    <div>
+      <button type="submit" id="btn-submit">Submit</button>
+      <button type="button" id="btn-cancel">Cancel</button>
+      <button type="button" id="btn-disabled" disabled>Disabled Action</button>
+    </div>
+  </form>
+  <div style="display:none;" id="hidden-element">
+    <button>Invisible Button</button>
+  </div>
+  <p class="decorative-text">This is decorative descriptive text that should be excluded from interactive list.</p>
+</body>
+</html>

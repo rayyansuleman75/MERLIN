@@ -18,6 +18,7 @@ Format: *chose X over Y because Z; revisit-if W.*
 - **ADR-012 (2026-12-20) — Sliding-window RPM + TPM bucket & zero-wait cascade (`POOL-07`):** Chose a reserve-slot sliding-window RPM/RPD + token-bucket TPM limiter with `max_bucket_wait_s` fail-fast cascade over naive fixed-capacity RPM token buckets (which permit up to `2*rpm-1` calls inside one 60s window and risk `429` bursts); `max_bucket_wait_s=None` enables queuing in burst drills.
 - **ADR-013 (2026-12-20) — Offline calibrated token counter (`CMPT-01`):** Chose a zero-network regex-chunk estimator (`ceil(len/6)` alnum, `ceil(len/2)` punct) calibrated within `±10%` of live Groq (`704`) and Gemini (`795`) prompt token counts over `tiktoken` (which downloads remote BPE files over HTTPS, violating `EI-CM-1`/offline CI predictability); revisit-if prompt sizes drift >10% on real `W1`/`W2` captures.
 - **ADR-014 (2026-12-20) — Dual-mode Action DSL parser (`DSL-01..04`):** Chose a parser supporting both structured JSON objects and clean call syntax (`click(4)`, `fs.move("a", "b")`) using Python `ast` safe-eval (rejecting imports/evals) over regex-only parsing, providing typed `Action` objects, `$ref`/`$row.*` interpolation, and standardized `ResultEnvelope` dispatch with zero network or framework dependencies.
+- **ADR-015 (2026-12-20) — V8-evaluated JS DOM walker & `data-merlin-id` tagging (`DOM-01..05`, `CDP-01`):** Chose an in-page evaluated JavaScript walker over Python-side Playwright IPC loops because V8 evaluates Shadow DOM and same-origin iframes natively in <15 ms (meeting NFR-3's <=100 ms target); elements are stamped with `data-merlin-id="n"` so Action DSL verbs execute 100% deterministically without CSS selector drift.
 
 ## Module Completion Certificates (Doc 3 §12)
 
@@ -28,4 +29,6 @@ Format: *chose X over Y because Z; revisit-if W.*
 | `BOOT` | 2026-12-20 | `CT-BOOT` (local + `windows-latest` CI) | `docs/evidence/GM0/` | DONE (PR #2, `dc2cb5d`) |
 | `POOL` | 2026-12-20 | `CT-POOL` (`tests/contracts/test_ct_pool.py`) | `POOL-01..08` verified (`735ee7e`) | `M1.1` READY (`POOL-09/10` & `GM-1` demo pending) |
 | `CMPT` | 2026-12-20 | `CT-CMPT` (`tests/contracts/test_ct_cmpt.py`) | `CMPT-01..02` verified (`ff50a4a`) | `M1.2` IN PROGRESS (`CMPT-03` fixtures after `DOM-02`) |
-| `DSL`  | 2026-12-20 | `CT-DSL` (`tests/contracts/test_ct_dsl.py`)   | `DSL-01..04` verified (`M1.2`)   | `M1.2` READY (`DSL-05` v1 freeze tag at Phase 1 end)  |
+| `DSL`  | 2026-12-20 | `CT-DSL` (`tests/contracts/test_ct_dsl.py`)   | `DSL-01..04` verified (`0b3b2cb`) | `M1.2` READY (`DSL-05` v1 freeze tag at Phase 1 end)  |
+| `DOM`  | 2026-12-20 | `CT-DOM` (`tests/contracts/test_ct_dom_cdp.py`) | `DOM-01..03,05` verified (`M1.2`) | `M1.2` IN PROGRESS (`DOM-04` virtualized in Ph2)      |
+| `CDP`  | 2026-12-20 | `CT-CDP` (`tests/contracts/test_ct_dom_cdp.py`) | `CDP-01,04` verified (`M1.2`)     | `M1.2` IN PROGRESS (`CDP-02/03` in Ph2)               |

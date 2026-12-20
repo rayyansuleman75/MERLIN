@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Shadow DOM & Iframe Fixture</title>
+</head>
+<body>
+  <h2>Host Page</h2>
+  <button id="host-btn">Host Button</button>
+  <div id="shadow-host"></div>
+  <iframe id="test-iframe" srcdoc="<html><body><button id='iframe-btn'>Iframe Button</button><input type='text' id='iframe-input' placeholder='Iframe text'></body></html>"></iframe>
+
+  <script>
+    const host = document.getElementById('shadow-host');
+    const shadow = host.attachShadow({ mode: 'open' });
+    shadow.innerHTML = `
+      <div>
+        <p>Inside Shadow Root</p>
+        <button id="shadow-btn">Shadow Button</button>
+        <input type="text" id="shadow-input" placeholder="Shadow input">
+      </div>
+    `;
+  </script>
+</body>
+</html>
