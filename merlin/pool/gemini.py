@@ -87,7 +87,10 @@ class GeminiAdapter:
                     self._endpoint, json=payload, headers=headers, timeout=self._timeout_s
                 )
             else:
-                async with httpx.AsyncClient(timeout=self._timeout_s) as client:
+                async with httpx.AsyncClient(
+                    timeout=self._timeout_s,
+                    transport=httpx.AsyncHTTPTransport(retries=2),
+                ) as client:
                     response = await client.post(self._endpoint, json=payload, headers=headers)
         except (httpx.TimeoutException, httpx.TransportError) as exc:
             raise TransientProviderError(
