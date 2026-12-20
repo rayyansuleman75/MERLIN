@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import time
 from pathlib import Path
 
 import pytest
@@ -192,14 +191,25 @@ async def test_ct_pool_20_concurrent_calls_pass_without_bucket_violation(tmp_pat
     """CT-POOL #4: 20 concurrent mock calls pass through buckets with zero violations."""
     cfg = _contract_config()
     ledger = CallLedger(tmp_path / "ct_burst.db")
-    window_s = 0.20  # 200ms sliding window (~0.60s total for 20 queued calls)
-    buckets = BucketRegistry.from_config(cfg, window_s=window_s)
+    window_s = 60.0  # Real 60s window driven deterministically across 20 concurrent tasks
+
+    now = 0.0
+    waiters: list[tuple[float, asyncio.Event]] = []
+
+    def vclock() -> float:
+        return now
+
+    async def vsleeper(dt: float) -> None:
+        ev = asyncio.Event()
+        waiters.append((now + dt, ev))
+        await ev.wait()
+
+    buckets = BucketRegistry.from_config(cfg, window_s=window_s, clock=vclock, sleeper=vsleeper)
     call_times: list[float] = []
 
     class RecordingMock(DeterministicMockProvider):
         async def chat(self, request: ChatRequest) -> ChatResponse:
-            await asyncio.sleep(0)  # Yield like real network I/O so batch tasks interleave
-            call_times.append(time.perf_counter())
+            call_times.append(vclock())
             return await super().chat(request)
 
     p1 = RecordingMock(
@@ -212,27 +222,46 @@ async def test_ct_pool_20_concurrent_calls_pass_without_bucket_violation(tmp_pat
         ledger,
         adapters={"p-small-1": p1},
         buckets=buckets,
+        clock=vclock,
         max_bucket_wait_s=None,  # Queue all 20 calls instead of rejecting/cascading
     )
 
-    reqs = [
-        ChatRequest(
-            messages=(ChatMessage(role="user", content=f"burst {i}"),),
-            role="decide",
-            request_id=f"burst-{i:02d}",
+    tasks = [
+        asyncio.create_task(
+            router.chat(
+                ChatRequest(
+                    messages=(ChatMessage(role="user", content=f"burst {i}"),),
+                    role="decide",
+                    request_id=f"burst-{i:02d}",
+                )
+            )
         )
         for i in range(20)
     ]
-    responses = await asyncio.gather(*(router.chat(req) for req in reqs))
+
+    steps = 0
+    while not all(t.done() for t in tasks):
+        await asyncio.sleep(0)
+        if all(t.done() for t in tasks):
+            break
+        steps += 1
+        assert steps < 50, "Virtual clock exceeded expected wakeup rounds"
+        assert waiters, "Incomplete tasks without scheduled bucket wakeups"
+        waiters.sort(key=lambda item: item[0])
+        now = max(now, waiters[0][0])
+        while waiters and waiters[0][0] <= now:
+            _, ev = waiters.pop(0)
+            ev.set()
+
+    responses = [await t for t in tasks]
     assert len(responses) == 20
     assert all(r.provider == "p-small-1" for r in responses)
 
-    # Verify sliding-window invariant across all recorded execution timestamps (rpm=5)
-    # Allow ~25ms jitter for Windows event-loop wakeup + synchronous SQLite inserts
+    # Verify strict 60s sliding-window invariant across all 20 recorded executions (rpm=5)
     sorted_t = sorted(call_times)
-    strict_window = window_s - 0.025
+    assert sorted_t == [0.0] * 5 + [60.0] * 5 + [120.0] * 5 + [180.0] * 5
     for idx, t_start in enumerate(sorted_t):
-        in_window = [t for t in sorted_t[idx:] if t < t_start + strict_window]
+        in_window = [t for t in sorted_t[idx:] if t < t_start + window_s]
         assert len(in_window) <= 5
 
 

@@ -75,7 +75,7 @@ class CallLedger:
 
     @contextmanager
     def _session(self) -> Iterator[sqlite3.Connection]:
-        conn = sqlite3.connect(self._db_path)
+        conn = sqlite3.connect(self._db_path, timeout=30.0)
         try:
             with conn:
                 yield conn
