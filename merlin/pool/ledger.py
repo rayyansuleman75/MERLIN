@@ -70,13 +70,13 @@ class CallLedger:
         self._db_path = db_path
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
         with self._session() as conn:
+            conn.execute("PRAGMA journal_mode=WAL;")
             conn.executescript(_SCHEMA_SQL)
 
     @contextmanager
     def _session(self) -> Iterator[sqlite3.Connection]:
-        conn = sqlite3.connect(self._db_path)
+        conn = sqlite3.connect(self._db_path, timeout=30.0)
         try:
-            conn.execute("PRAGMA journal_mode=WAL;")
             with conn:
                 yield conn
         finally:
