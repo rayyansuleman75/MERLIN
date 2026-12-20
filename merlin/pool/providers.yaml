@@ -1,0 +1,91 @@
+# MERLIN Provider Registry (Doc 1 FS-15, §6.9)
+# Hard rule: $0.00 permanent free tiers only (NFR-5). Never place API keys here.
+# Limits verified against Dec 2026 public sources; verify exact org/project quotas in console
+# before running live calls in POOL-02 / POOL-03.
+
+schema_version: 1
+
+role_to_tier:
+  decide: small
+  extract: small
+  compact: small
+  plan: large
+  replan: large
+  vision: vision
+
+providers:
+  - id: groq-small
+    adapter: openai_compat
+    base_url: https://api.groq.com/openai/v1
+    api_key_env: GROQ_API_KEY
+    model: openai/gpt-oss-20b
+    tier: small
+    roles: [decide, extract, compact]
+    priority: 1
+    enabled: true
+    supports_json_mode: true
+    supports_vision: false
+    limits:
+      rpm: 30
+      rpd: 1000
+      tpm: 8000
+      tpd: 200000
+
+  - id: groq-large
+    adapter: openai_compat
+    base_url: https://api.groq.com/openai/v1
+    api_key_env: GROQ_API_KEY
+    model: openai/gpt-oss-120b
+    tier: large
+    roles: [plan, replan]
+    priority: 2
+    enabled: true
+    supports_json_mode: true
+    supports_vision: false
+    limits:
+      rpm: 10
+      rpd: 100
+      tpm: 8000
+      tpd: 200000
+
+  - id: gemini-flash
+    adapter: gemini
+    base_url: https://generativelanguage.googleapis.com/v1beta
+    api_key_env: GEMINI_API_KEY
+    model: gemini-3.8-flash
+    tier: large
+    roles: [plan, replan]
+    priority: 1
+    enabled: true
+    supports_json_mode: true
+    supports_vision: true
+    # Google hides universal free-tier text quotas; inspect AI Studio per project.
+    limits: {}
+
+  - id: gemini-vision
+    adapter: gemini
+    base_url: https://generativelanguage.googleapis.com/v1beta
+    api_key_env: GEMINI_API_KEY
+    model: gemini-3.8-flash
+    tier: vision
+    roles: [vision]
+    priority: 1
+    enabled: true
+    supports_json_mode: true
+    supports_vision: true
+    limits: {}
+
+  - id: openrouter-free
+    adapter: openai_compat
+    base_url: https://openrouter.ai/api/v1
+    api_key_env: OPENROUTER_API_KEY
+    model: openrouter/free
+    tier: small
+    roles: [decide, extract, compact]
+    priority: 10
+    enabled: true
+    supports_json_mode: true
+    supports_vision: false
+    limits:
+      rpm: 20
+      rpd: 50

@@ -13,9 +13,12 @@ Format: *chose X over Y because Z; revisit-if W.*
 - **ADR-007 (2026-12-19) — Reference-driven engineering policy:** Chose installing maintained packages via lockfile + studying 2–3 permissive-license (`MIT`/`Apache-2.0`/`BSD`) repos only for edge-case patterns before clean-room implementation against MERLIN contracts, over copy-pasting external repos; revisit-if none.
 - **ADR-008 (2026-12-20) — Accessibility Insights substituting for `Inspect.exe` (`BOOT-07`):** Chose Microsoft's Accessibility Insights for Windows (Live Inspect) over installing the multi-GB Windows SDK solely for legacy `Inspect.exe`, because both query the same Windows UI Automation API and show full properties/patterns; web rows (`#8`–`#11`) were surveyed via Firefox (`Gecko`), with Chromium DOM quirks verified later in `DOM-01..05`; revisit-if UIA differences appear on `pywinauto`.
 - **ADR-009 (2026-12-20) — `W2` split target (`BOOT-11`):** Chose `github.com` (public read-only, surveyed in `M0.1` `#9`) paired with `demo.playwright.dev/todomvc` (write-safe React SPA companion, DOM verified in `DOM-01`) over automated authenticated writes on GitHub, because GitHub login/writes risk `R3` bot checks, 2FA, and repo pollution while `todomvc` allows deterministic async mutation and delete-gate tests; revisit-if `todomvc` lacks async complexity during `EVAL-03`.
+- **ADR-010 (2026-12-20) — `POOL` adapters & Dec 2026 free tiers:** Chose generic `httpx` `openai_compat` + `gemini` adapters over heavyweight SDKs/LiteLLM to stay inside `NFR-4` (≤300 MB RAM) and inspect rate-limit headers directly; excluded Cerebras from default `providers.yaml` because its Dec 2026 trial requires a payment method and expires in 30 days (`NFR-5`).
 
 ## Module Completion Certificates (Doc 3 §12)
 
 | Module | Date | Contract Test | Evidence Path | Status |
 |---|---|---|---|---|
-| `BOOT` | 2026-12-20 | `CT-BOOT` (local + `windows-latest` CI) | `docs/evidence/GM0/` | DONE (pending PR #2 merge) |
+- **ADR-010 (2026-12-20) — `POOL` adapters & Dec 2026 free tiers:** Chose generic `httpx` `openai_compat` + `gemini` adapters over heavyweight SDKs/LiteLLM to stay inside `NFR-4` (≤300 MB RAM) and inspect rate-limit headers directly; excluded Cerebras from default `providers.yaml` because its Dec 2026 trial requires a payment method and expires in 30 days (`NFR-5`).
+
+| `BOOT` | 2026-12-20 | `CT-BOOT` (local + `windows-latest` CI) | `docs/evidence/GM0/` | DONE (PR #2, `dc2cb5d`) |
