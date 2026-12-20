@@ -54,6 +54,16 @@ class MalformedOutputError(PoolError):
     """Raised when structured output fails validation after repair retry."""
 
 
+class AllProvidersFailedError(PoolError):
+    """Raised when every enabled provider in the target tier failed or hit limits."""
+
+    def __init__(self, tier: Tier, attempts: tuple[tuple[str, str], ...]) -> None:
+        summary = "; ".join(f"{pid}: {err}" for pid, err in attempts)
+        super().__init__(f"All providers in tier {tier!r} failed: {summary}")
+        self.tier = tier
+        self.attempts = attempts
+
+
 class ChatMessage(BaseModel):
     """Single message in a provider-neutral conversation."""
 
