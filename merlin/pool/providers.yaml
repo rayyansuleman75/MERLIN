@@ -1,7 +1,7 @@
 # MERLIN Provider Registry (Doc 1 FS-15, §6.9)
 # Hard rule: $0.00 permanent free tiers only (NFR-5). Never place API keys here.
-# Limits verified against Dec 2026 public sources; verify exact org/project quotas in console
-# before running live calls in POOL-02 / POOL-03.
+# Groq limits reflect console.groq.com verified on 2026-12-20.
+# Verify Gemini model IDs via: python scripts/pool_discover.py (0 tokens / 0 RPD).
 
 schema_version: 1
 
@@ -26,8 +26,25 @@ providers:
     supports_json_mode: true
     supports_vision: false
     limits:
-      rpm: 30
-      rpd: 1000
+      rpm: 10
+      rpd: 100
+      tpm: 8000
+      tpd: 200000
+
+  - id: groq-qwen
+    adapter: openai_compat
+    base_url: https://api.groq.com/openai/v1
+    api_key_env: GROQ_API_KEY
+    model: qwen/qwen3.8-27b
+    tier: small
+    roles: [decide, extract, compact]
+    priority: 2
+    enabled: true
+    supports_json_mode: true
+    supports_vision: false
+    limits:
+      rpm: 10
+      rpd: 100
       tpm: 8000
       tpd: 200000
 
@@ -52,7 +69,7 @@ providers:
     adapter: gemini
     base_url: https://generativelanguage.googleapis.com/v1beta
     api_key_env: GEMINI_API_KEY
-    model: gemini-3.8-flash
+    model: gemini-3.5-flash-lite
     tier: large
     roles: [plan, replan]
     priority: 1
@@ -66,7 +83,7 @@ providers:
     adapter: gemini
     base_url: https://generativelanguage.googleapis.com/v1beta
     api_key_env: GEMINI_API_KEY
-    model: gemini-3.8-flash
+    model: gemini-3.5-flash-lite
     tier: vision
     roles: [vision]
     priority: 1

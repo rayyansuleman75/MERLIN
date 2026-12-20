@@ -12,6 +12,7 @@ dependencies = [
     "pydantic>=2.7",
     "pyyaml>=6.0",
     "python-dotenv>=1.0",
+    "httpx>=0.28",
     "pywinauto>=0.6.9; sys_platform == 'win32'",
 ]
 

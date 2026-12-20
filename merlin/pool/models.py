@@ -46,6 +46,10 @@ class TransientProviderError(PoolError):
         self.status_code = status_code
 
 
+class ModelUnavailableError(PoolError):
+    """Raised on HTTP 404 when a configured model ID is retired or unavailable."""
+
+
 class MalformedOutputError(PoolError):
     """Raised when structured output fails validation after repair retry."""
 
