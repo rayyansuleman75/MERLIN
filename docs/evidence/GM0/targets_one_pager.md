@@ -1,0 +1,17 @@
+# MERLIN Benchmark Targets One-Pager (`M0.5` / `BOOT-11` / `GM-0`)
+
+- **Date:** 2026-12-20
+- **Basis:** Selected from `docs/evidence/GM0/tree_quality_table.md` (`M0.1`, 11 candidates), `pad_notes.md` (`M0.2`), `omniparser_notes.md` (`M0.3`), and `everything_latency.md` (`M0.4`).
+
+| Slot | Class | Selected Target | Justification (from `M0.1`) | Auth Flow | Anti-Bot / CAPTCHA Posture |
+|---|---|---|---|---|---|
+| `W1` | SSR form portal | **`the-internet.herokuapp.com`** | `rich` tree (`#10`): clean `AutomationId`s (`username`, `password`), explicit `LabeledBy`, `IsPassword=True`, multi-page forms/controls (`/login`, `/dropdown`, `/checkboxes`, dynamic loading). | Practice form login (`tomsmith` demo account; no real credentials). | None observed; public testbed, zero real side effects. |
+| `W2` | JS-heavy SPA | **`github.com` (public read-only)** + **`demo.playwright.dev/todomvc`** *(write-safe companion)* | `github.com` (`#9`, `rich`): real production React SPA with volatile `_R_*` IDs, hashed CSS classes, and `ExpandCollapse`-only menus. Because automated GitHub login/writes risk `R3`/2FA/ToS limits, `demo.playwright.dev/todomvc` covers async create/edit/toggle/delete mutations cleanly *(to be verified directly in Chromium during `DOM-01`)*. | Unauthenticated public browsing on `github.com`; no auth required on `todomvc`. | None observed on unauthenticated public reads / `todomvc` *(GitHub authenticated writes explicitly excluded to avoid `R3`)*. |
+| `D1` | Windows desktop app (+ filesystem ops) | **Notepad** *(+ `FSOP` local disk ops)* | `rich` mixed `XAML` + nested `Win32` (`RichEditD2DPT`) tree (`#1`); writable `ValuePattern` on `Document(50030)` with no `AutomationId`; empirically exposed Windows 11 launcher-stub crash and silent PAD text corruption (`M0.2`). `Calculator` (`#2`, `rich`) remains an optional multi-step `Invoke` smoke fixture. | Local OS session only (no app login). | None (offline native Windows app). |
+
+## What We Saw in the Trees (Why These Three Cover Real Complexity)
+- **Pattern diversity:** `Invoke`, `Toggle`, `ExpandCollapse`, `SelectionItem`, `Value(rw)`, `Text`/`Text2`/`TextEdit`, `Scroll`, and `ScrollItem` appear across the selected targets — buttons do **not** uniformly expose `Invoke`.
+- **Identity & privacy traps:** Volatile React/Parsoid/Monaco IDs (`_R_*`, `mw5g`, `list_id_2_21`), missing `AutomationId` on Notepad's `Document`, and `IsPassword=True` redaction requirement on `W1`.
+- **DPI & launcher traps:** 150% DPI scaling (`BoundingRectangle = 1.5× LogicalSize`) and Windows 11 `System32\notepad.exe` launcher-stub exit behavior.
+- **Structure beats pixels (`M0.3`):** OmniParser V2.0 took `0.91–5.58 s` (37–267 elements) and lost `AutomationId`/`LabeledBy`/`IsPassword`, mangled Urdu/RTL ad text, and boxed Paint's canvas as an interactive `'Circle'`.
+- **Not selected as primary targets (documented exclusions):** `Paint` canvas (`partial`, opaque canvas — reserved for Tier-2/3 escalation tests), `MS Word` (`Body` lacks `ValuePattern` — confirms Principle 3 `API over GUI`), and `Toffeeshare.com` (`partial`, unnamed `generic` dropzone + `#32770` Win32 modal + third-party Urdu/ad tracking URLs — useful future adversarial fixture).
