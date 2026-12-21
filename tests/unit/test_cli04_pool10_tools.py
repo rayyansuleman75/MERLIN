@@ -1,0 +1,292 @@
+"""Unit/integration tests for CLI-04, POOL-10 burst drill, and non-GUI tool executors."""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+
+from merlin.adapters.tools.executors import (
+    ToolDependencyError,
+    build_default_tool_executors,
+    http_download,
+    llm_summarize,
+    pdf_extract,
+    pptx_build,
+    web_search,
+    xls_read,
+    xls_write,
+)
+from merlin.clients.cli import main as cli_main
+from merlin.clients.cli.control import ControlSignalStore, apply_pending_kill_signal
+from merlin.core.audit import AuditStore
+from merlin.core.compact import CompactPageState, ElementRecord, RenderedCompactState
+from merlin.core.dsl import Action, ClickAction, ResultEnvelope
+from merlin.core.gates import GateQueue
+from merlin.core.kill_switch import KillSwitch
+from merlin.core.loop import CheckpointStore, KernelLoop, PlanStep, RunPlan
+from merlin.core.planning.registry import load_tool_registry
+from merlin.core.planning.scheduler import execute_dag_parallel
+from merlin.core.planning.validator import DagNode, DagPlan
+from merlin.pool import (
+    CallLedger,
+    DeterministicMockProvider,
+    MockStep,
+    ModelRouter,
+    PoolConfig,
+    ProviderConfig,
+)
+
+
+def _mock_router(db_path: Path, reply: str) -> ModelRouter:
+    cfg = PoolConfig(
+        role_to_tier={
+            "decide": "small",
+            "extract": "small",
+            "compact": "small",
+            "plan": "large",
+            "replan": "large",
+            "vision": "vision",
+        },
+        providers=(
+            ProviderConfig(
+                id="mock-small",
+                adapter="mock",
+                api_key_env="MOCK_KEY",
+                model="mock-s",
+                tier="small",
+                roles=("compact", "decide", "extract"),
+                priority=1,
+            ),
+        ),
+    )
+    mock = DeterministicMockProvider(
+        [MockStep(content=reply)], provider_id="mock-small", model="mock-s"
+    )
+    return ModelRouter(cfg, CallLedger(db_path), adapters={"mock-small": mock})
+
+
+def test_cli04_status_kill_and_resume_commands(tmp_path: Path) -> None:
+    import io
+
+    db_path = tmp_path / "ctrl.db"
+    missing_db = tmp_path / "absent.db"
+
+    # Missing DB fails cleanly without creating phantom file
+    assert cli_main(["status", "--db", str(missing_db)], stream=io.StringIO()) == 1
+    assert not missing_db.exists()
+    assert cli_main(["kill", "--db", str(missing_db)], stream=io.StringIO()) == 1
+    assert not missing_db.exists()
+
+    audit = AuditStore(db_path)
+    ckpts = CheckpointStore(db_path)
+    plan = RunPlan(
+        plan_id="p-cli04",
+        task_text="resumable job",
+        steps=(
+            PlanStep(step_index=0, description="s0", action=ClickAction(n=1)),
+            PlanStep(step_index=1, description="s1", action=ClickAction(n=1)),
+            PlanStep(step_index=2, description="s2", action=ClickAction(n=1)),
+        ),
+    )
+    plan_file = tmp_path / "plan.json"
+    plan_file.write_text(plan.model_dump_json(), encoding="utf-8")
+
+    audit.start_run(run_id="r-ctrl", task_text="resumable job", plan_json=plan.model_dump_json())
+    ckpts.save(
+        run_id="r-ctrl",
+        last_verified_step_index=0,
+        completed_steps=(0,),
+        state="HALTED",
+        reason="operator stop",
+    )
+
+    # Kill command writes durable cross-process signal
+    kill_out = io.StringIO()
+    assert (
+        cli_main(
+            ["kill", "--run-id", "r-ctrl", "--reason", "stop now", "--db", str(db_path)],
+            stream=kill_out,
+        )
+        == 0
+    )
+    assert "KILL SIGNAL QUEUED" in kill_out.getvalue()
+
+    status_out = io.StringIO()
+    assert cli_main(["status", "--run-id", "r-ctrl", "--db", str(db_path)], stream=status_out) == 0
+    assert "completed=[0]" in status_out.getvalue()
+    assert "Kill Signal     : PENDING (stop now)" in status_out.getvalue()
+
+    # Propagating kill signal marks KillSwitch and clears pending row
+    ks = KillSwitch()
+    assert apply_pending_kill_signal(db_path, "r-ctrl", ks) is True
+    assert ks.is_triggered() is True
+    assert ControlSignalStore(db_path).pending_kill("r-ctrl") is None
+
+    # Resume skips step 0 and executes only steps 1 and 2
+    executed: list[int] = []
+
+    def _factory(
+        a: AuditStore,
+        g: GateQueue,
+        c: CheckpointStore,
+        k: KillSwitch,
+        r: object,
+    ) -> KernelLoop:
+        _ = r
+
+        async def _perceive() -> CompactPageState:
+            return CompactPageState(
+                title="T", mode="dom", elements=(ElementRecord(role="button", label="Go"),)
+            )
+
+        async def _decide(_s: PlanStep, _r: RenderedCompactState) -> Action:
+            return ClickAction(n=1)
+
+        async def _act(action: Action, idx: int) -> ResultEnvelope:
+            executed.append(idx)
+            return ResultEnvelope(
+                action_id=f"res-{idx}", verb=action.verb, success=True, latency_ms=1.0
+            )
+
+        async def _probe() -> Any:
+            from merlin.core.verify import ObservationContext
+
+            return ObservationContext()
+
+        return KernelLoop(
+            audit_store=a,
+            gate_queue=g,
+            checkpoint_store=c,
+            kill_switch=k,
+            perceive=_perceive,
+            decide=_decide,
+            act=_act,
+            probe=_probe,
+        )
+
+    res_out = io.StringIO()
+    code = cli_main(
+        [
+            "resume",
+            "--run-id",
+            "r-ctrl",
+            "--plan-file",
+            str(plan_file),
+            "--db",
+            str(db_path),
+        ],
+        stream=res_out,
+        kernel_factory=_factory,
+    )
+    assert code == 0
+    assert executed == [1, 2]
+    assert "REPORT [COMPLETED]" in res_out.getvalue()
+
+
+def test_pool10_burst_drill_script_mock_zero_429(tmp_path: Path) -> None:
+    out_file = tmp_path / "burst_evidence.json"
+    db_file = tmp_path / "burst.db"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "scripts/pool_burst_drill.py",
+            "--mode",
+            "mock",
+            "--calls",
+            "20",
+            "--db",
+            str(db_file),
+            "--out",
+            str(out_file),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr or proc.stdout
+    report = json.loads(out_file.read_text(encoding="utf-8"))
+    assert report["succeeded"] == 20
+    assert report["unhandled_429"] == 0
+    assert report["total_cost_usd"] == 0.0
+
+
+async def test_tools_executors_and_parallel_scheduler_integration(tmp_path: Path) -> None:
+    # http.download rejects non-http scheme & auto-renames collisions
+    with pytest.raises(ValueError, match="http/https"):
+        await http_download("file:///etc/passwd", tmp_path / "x.txt")
+
+    def _dl_handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=b"hello-world")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_dl_handler)) as client:
+        d1 = await http_download("https://example.local/a.txt", tmp_path / "a.txt", client=client)
+        d2 = await http_download("https://example.local/a.txt", tmp_path / "a.txt", client=client)
+    assert Path(d1["path"]).name == "a.txt"
+    assert Path(d2["path"]).name == "a_1.txt"
+    assert d1["size_bytes"] == 11
+
+    # web.search + llm.summarize + csv xls.write/read
+    async def _fake_search(q: str, limit: int) -> list[dict[str, str]]:
+        return [{"title": f"Hit {q}", "url": "https://example.local", "snippet": "ok"}][:limit]
+
+    hits = await web_search("merlin", limit=3, search_fn=_fake_search)
+    assert len(hits) == 1
+
+    router = _mock_router(tmp_path / "sum.db", "Short summary.")
+    summary = await llm_summarize(router, "Long input text")
+    assert summary == "Short summary."
+    assert router.ledger.total_cost_usd() == 0.0
+
+    csv_path = tmp_path / "data.csv"
+    xls_write(csv_path, [{"name": "Alice", "score": "10"}])
+    assert xls_read(csv_path) == [{"name": "Alice", "score": "10"}]
+
+    # Optional packages raise explicit ToolDependencyError if absent
+    dummy_pdf = tmp_path / "sample.pdf"
+    dummy_pdf.write_bytes(b"%PDF-1.4")
+    with contextlib.suppress(ToolDependencyError):
+        pdf_extract(dummy_pdf)
+    with contextlib.suppress(ToolDependencyError):
+        pptx_build({"title": "Deck", "slides": []}, tmp_path / "deck.pptx")
+
+    # Parallel DAG execution through build_default_tool_executors
+    notified: list[tuple[str, str]] = []
+
+    def _record_notify(user: str, text: str) -> bool:
+        notified.append((user, text))
+        return True
+
+    executors = build_default_tool_executors(
+        router=router,
+        search_fn=_fake_search,
+        notify_fn=_record_notify,
+    )
+    reg = load_tool_registry()
+    dag = DagPlan(
+        task="search and notify",
+        nodes=(
+            DagNode(id="s1", tool="web.search", args={"query": "a"}, output="o1"),
+            DagNode(id="s2", tool="web.search", args={"query": "b"}, output="o2"),
+            DagNode(
+                id="n1",
+                tool="notify",
+                args={"user": "op", "text": "done"},
+                after=("s1", "s2"),
+            ),
+        ),
+    )
+    rep = await execute_dag_parallel(
+        dag,
+        reg,
+        lambda node, args: executors[node.tool](args),
+        max_concurrency=2,
+    )
+    assert len(rep.outcomes) == 3
+    assert notified == [("op", "done")]

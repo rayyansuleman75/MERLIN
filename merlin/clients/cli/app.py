@@ -13,6 +13,7 @@ from typing import Any, TextIO
 from dotenv import load_dotenv
 from pydantic import ValidationError
 
+from merlin.clients.cli.control import ControlSignalStore, format_run_status
 from merlin.clients.cli.gates_prompt import run_gate_prompt_loop
 from merlin.clients.cli.params import (
     CliInputError,
@@ -345,6 +346,38 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     report_cmd.add_argument("--run-id", default=None, help="Run ID to inspect.")
     report_cmd.add_argument("--db", type=Path, default=DEFAULT_DB_PATH, help="SQLite audit DB.")
+
+    status_cmd = sub.add_parser(
+        "status",
+        help="Display run checkpoint, pending gates, and kill-signal status (CLI-04).",
+    )
+    status_cmd.add_argument("--run-id", default=None, help="Run ID (latest if omitted).")
+    status_cmd.add_argument("--db", type=Path, default=DEFAULT_DB_PATH, help="SQLite DB path.")
+
+    kill_cmd = sub.add_parser(
+        "kill",
+        help="Queue a cross-process kill signal for an active run (CLI-04).",
+    )
+    kill_cmd.add_argument("--run-id", default=None, help="Run ID (latest if omitted).")
+    kill_cmd.add_argument(
+        "--reason",
+        default="operator CLI kill command",
+        help="Reason recorded on the kill signal.",
+    )
+    kill_cmd.add_argument("--db", type=Path, default=DEFAULT_DB_PATH, help="SQLite DB path.")
+
+    resume_cmd = sub.add_parser(
+        "resume",
+        help="Resume a halted run idempotently from its last checkpoint (CLI-04, KRN-03).",
+    )
+    resume_cmd.add_argument("--run-id", required=True, help="Run ID to resume.")
+    resume_cmd.add_argument(
+        "--plan-file",
+        type=Path,
+        required=True,
+        help="Serialized RunPlan JSON matching the original run.",
+    )
+    resume_cmd.add_argument("--db", type=Path, default=DEFAULT_DB_PATH, help="SQLite DB path.")
     return parser
 
 
@@ -464,6 +497,89 @@ def main(
         out_stream.write(text + "\n")
         out_stream.flush()
         return 0
+
+    if args.command == "status":
+        if not args.db.exists():
+            out_stream.write(f"ERROR: Database not found: {args.db}\n")
+            out_stream.flush()
+            return 1
+        try:
+            text = format_run_status(args.db, run_id=args.run_id)
+        except KeyError as exc:
+            out_stream.write(f"ERROR: {exc}\n")
+            out_stream.flush()
+            return 1
+        out_stream.write(text + "\n")
+        out_stream.flush()
+        return 0
+
+    if args.command == "kill":
+        if not args.db.exists():
+            out_stream.write(f"ERROR: Database not found: {args.db}\n")
+            out_stream.flush()
+            return 1
+        target_id = args.run_id
+        if target_id is None:
+            recent = AuditStore(args.db).list_runs(limit=1)
+            if not recent:
+                out_stream.write("ERROR: No runs recorded in database.\n")
+                out_stream.flush()
+                return 1
+            target_id = recent[0].run_id
+        sig = ControlSignalStore(args.db).request_kill(target_id, reason=args.reason)
+        out_stream.write(
+            f"KILL SIGNAL QUEUED: run_id={sig.run_id} id={sig.id} reason={sig.reason}\n"
+        )
+        out_stream.flush()
+        return 0
+
+    if args.command == "resume":
+        if not args.db.exists():
+            out_stream.write(f"ERROR: Database not found: {args.db}\n")
+            out_stream.flush()
+            return 1
+        try:
+            plan = load_run_plan_file(args.plan_file)
+        except CliInputError as exc:
+            renderer._write(f"INPUT ERROR: {exc}")
+            return 1
+        if kernel_factory is None:
+            renderer._write(
+                "No runtime adapter factory wired; supply kernel_factory to resume a RunPlan."
+            )
+            return 1
+
+        async def _do_resume() -> RunReport:
+            audit = AuditStore(args.db)
+            gates = GateQueue(
+                args.db,
+                on_decision=lambda req, dec: audit.record_gate_decision(
+                    gate_id=req.gate_id,
+                    run_id=req.run_id,
+                    step_index=req.step_index,
+                    kind=req.kind,
+                    outcome=dec.outcome,
+                    decided_by=dec.decided_by,
+                    channel=dec.channel,
+                    decided_ts_utc=dec.decided_ts_utc,
+                    evidence_json=req.evidence.model_dump_json(),
+                    note=dec.note,
+                ),
+            )
+            checkpoints = CheckpointStore(args.db)
+            kill_switch = KillSwitch()
+            loop = kernel_factory(audit, gates, checkpoints, kill_switch, renderer)
+            report = await loop.resume_plan(run_id=args.run_id, plan=plan)
+            renderer.render_report(report)
+            return report
+
+        try:
+            resume_report = asyncio.run(_do_resume())
+        except KeyError as exc:
+            out_stream.write(f"ERROR: {exc}\n")
+            out_stream.flush()
+            return 1
+        return 0 if resume_report.status == "COMPLETED" else 1
 
     if args.command == "replay":
         try:
