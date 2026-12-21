@@ -22,6 +22,7 @@ Format: *chose X over Y because Z; revisit-if W.*
 - **ADR-016 (2026-12-20) — Pattern-first desktop actuation & live cache binding (`UIA-01..02`, `UIAA-01`):** Chose UIA COM pattern execution (`InvokePattern`, `ValuePattern.SetValue`, `TogglePattern`) over synthetic mouse/keyboard events (`SendInput`) because COM patterns execute on background windows without moving the cursor or stealing focus; element wrappers are indexed in `UiaDesktopManager` during observation for sub-millisecond dispatch.
 - **ADR-017 (2026-12-21) — Hand-rolled `asyncio` kernel (`KRN-01`):** Chose a hand-rolled Python `asyncio` state machine + SQLite checkpoints over `langgraph` + `langgraph-checkpoint-sqlite` because it aligns with Proposal p. 9 and Doc 1 `R6`, avoids framework CVE/dependency churn, keeps RAM minimal (`NFR-4`), and gives 100% ownership over `INV-1/4/6`; revisit-if cyclic multi-agent orchestration requirements appear.
 - **ADR-018 (2026-12-21) — Append-only hash-chained audit log (`AUD-01/03`, `INV-6`):** Chose SQLite `BEGIN IMMEDIATE` SHA-256 `prev_hash`→`entry_hash` chaining plus `BEFORE UPDATE`/`DELETE` abort triggers and an `irreversible`/`gate_id` schema supporting Doc 5's exact `INV-1` SQL query; revisit-if multi-process concurrent writes outgrow SQLite WAL.
+- **ADR-019 (2026-12-21) — Official Win32 `RegisterHotKey` kill switch (`KRN-04`, `R7`):** Chose Win32 `RegisterHotKey` (`Ctrl+Alt+F12`, `MOD_NOREPEAT`) via stdlib `ctypes` over low-level keyboard hooks (`pynput`/`keyboard`) because global hooks risk antivirus/Defender keylogger flags (`R7`) and add unnecessary dependencies.
 
 ## Module Completion Certificates (Doc 3 §12)
 
@@ -39,4 +40,5 @@ Format: *chose X over Y because Z; revisit-if W.*
 | `UIAA` | 2026-12-20 | `CT-UIAA` (`tests/contracts/test_ct_uia.py`)    | `UIAA-01` verified (PR #9)       | `M1.2` COMPLETE (`UIAA-02..04` in Ph2)                |
 | `VER`  | 2026-12-21 | `CT-VER` (`tests/contracts/test_ct_ver_gate_aud.py`) | `VER-01..02` verified (`M1.4`) | `M1.4` IN PROGRESS (`VER-03..04` in Ph2)          |
 | `GATE` | 2026-12-21 | `CT-GATE` (`tests/contracts/test_ct_ver_gate_aud.py`) | `GATE-01` verified (`INV-4`)  | `M2.2` IN PROGRESS (`GATE-02..07` next)           |
-| `AUD`  | 2026-12-21 | `CT-AUD` (`tests/contracts/test_ct_ver_gate_aud.py`) | `AUD-01,03` verified (`INV-6`) | `M1.6` IN PROGRESS (`AUD-02` screenshot policy)   |
+| `AUD`  | 2026-12-21 | `CT-AUD` (`tests/contracts/test_ct_ver_gate_aud.py`) | `AUD-01,03` verified (`69bf893`) | `M1.6` IN PROGRESS (`AUD-02` screenshot policy) |
+| `KRN`  | 2026-12-21 | `CT-KRN` (`tests/contracts/test_ct_krn.py`)          | `KRN-01,02,04,05` verified (`M1.4`) | `M1.4` IN PROGRESS (`KRN-03` resume in Ph2)  |
