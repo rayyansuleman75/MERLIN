@@ -1,0 +1,222 @@
+{
+  "schema_version": 1,
+  "tools": [
+    {
+      "name": "web.search",
+      "description": "Search public web sources and return ranked result summaries.",
+      "params": {
+        "query": {"type": "str", "required": true, "description": "Search query text."},
+        "limit": {"type": "int", "required": false, "description": "Max results to return."}
+      },
+      "returns": "list",
+      "irreversible": false,
+      "default_gate": null
+    },
+    {
+      "name": "http.download",
+      "description": "Download a file over HTTP/HTTPS to a local destination path.",
+      "params": {
+        "url": {"type": "str", "required": true, "description": "Remote file address."},
+        "dest_path": {"type": "str", "required": true, "description": "Local destination path."}
+      },
+      "returns": "str",
+      "irreversible": false,
+      "default_gate": null
+    },
+    {
+      "name": "pdf.extract",
+      "description": "Extract plain text from a local PDF document.",
+      "params": {
+        "file_path": {"type": "str", "required": true, "description": "Path to local PDF file."}
+      },
+      "returns": "str",
+      "irreversible": false,
+      "default_gate": null
+    },
+    {
+      "name": "llm.summarize",
+      "description": "Summarize, extract, or compare text via the model pool.",
+      "params": {
+        "text": {"type": "str", "required": true, "description": "Source text to analyze."},
+        "instruction": {"type": "str", "required": false, "description": "Guidance prompt."}
+      },
+      "returns": "str",
+      "irreversible": false,
+      "default_gate": null
+    },
+    {
+      "name": "pptx.build",
+      "description": "Build a presentation file from a structured outline.",
+      "params": {
+        "outline": {"type": "dict", "required": true, "description": "Slide outline object."},
+        "output_path": {"type": "str", "required": true, "description": "Destination file path."}
+      },
+      "returns": "str",
+      "irreversible": false,
+      "default_gate": null
+    },
+    {
+      "name": "xls.read",
+      "description": "Read tabular rows from a local spreadsheet file.",
+      "params": {
+        "file_path": {"type": "str", "required": true, "description": "Spreadsheet file path."},
+        "sheet": {"type": "str", "required": false, "description": "Optional sheet name."}
+      },
+      "returns": "list",
+      "irreversible": false,
+      "default_gate": null
+    },
+    {
+      "name": "xls.write",
+      "description": "Write tabular rows to a local spreadsheet file.",
+      "params": {
+        "file_path": {"type": "str", "required": true, "description": "Output spreadsheet path."},
+        "rows": {"type": "list", "required": true, "description": "Rows to write."},
+        "sheet": {"type": "str", "required": false, "description": "Optional sheet name."}
+      },
+      "returns": "str",
+      "irreversible": false,
+      "default_gate": null
+    },
+    {
+      "name": "fs.move",
+      "description": "Move files safely using copy -> verify -> delete-source semantics.",
+      "params": {
+        "src": {"type": "str", "required": true, "description": "Source path."},
+        "dst": {"type": "str", "required": true, "description": "Destination path."},
+        "collision": {"type": "str", "required": false, "description": "ask or auto_rename."}
+      },
+      "returns": "dict",
+      "irreversible": true,
+      "default_gate": "G1"
+    },
+    {
+      "name": "fs.copy",
+      "description": "Copy files with size/count verification and collision checking.",
+      "params": {
+        "src": {"type": "str", "required": true, "description": "Source path."},
+        "dst": {"type": "str", "required": true, "description": "Destination path."},
+        "collision": {"type": "str", "required": false, "description": "ask or auto_rename."}
+      },
+      "returns": "dict",
+      "irreversible": false,
+      "default_gate": null
+    },
+    {
+      "name": "fs.delete",
+      "description": "Quarantine files into local trash store with restore support.",
+      "params": {
+        "path": {"type": "str", "required": true, "description": "Path to quarantine."}
+      },
+      "returns": "dict",
+      "irreversible": true,
+      "default_gate": "G1"
+    },
+    {
+      "name": "fs.scan",
+      "description": "Run a leveled, time-boxed filesystem scan without following junctions.",
+      "params": {
+        "path": {"type": "str", "required": true, "description": "Root folder path."},
+        "max_depth": {"type": "int", "required": false, "description": "Scan depth 0..3."},
+        "time_box_s": {"type": "float", "required": false, "description": "Budget in seconds."}
+      },
+      "returns": "list",
+      "irreversible": false,
+      "default_gate": null
+    },
+    {
+      "name": "es.search",
+      "description": "Query the local filesystem index for fast file or folder lookup.",
+      "params": {
+        "query": {"type": "str", "required": true, "description": "Index search query."},
+        "limit": {"type": "int", "required": false, "description": "Max hits to return."}
+      },
+      "returns": "list",
+      "irreversible": false,
+      "default_gate": null
+    },
+    {
+      "name": "notify",
+      "description": "Send a notification message to the operator.",
+      "params": {
+        "user": {"type": "str", "required": true, "description": "Target recipient identifier."},
+        "text": {"type": "str", "required": true, "description": "Notification body."}
+      },
+      "returns": "bool",
+      "irreversible": true,
+      "default_gate": "G1"
+    },
+    {
+      "name": "browser.navigate",
+      "description": "Navigate the managed browser to an address.",
+      "params": {
+        "url": {"type": "str", "required": true, "description": "Destination web address."}
+      },
+      "returns": "dict",
+      "irreversible": false,
+      "default_gate": null
+    },
+    {
+      "name": "browser.click",
+      "description": "Click an indexed interactive web element.",
+      "params": {
+        "n": {"type": "int", "required": true, "description": "1-based element index."}
+      },
+      "returns": "dict",
+      "irreversible": false,
+      "default_gate": null
+    },
+    {
+      "name": "browser.type",
+      "description": "Type text into an indexed web input field.",
+      "params": {
+        "n": {"type": "int", "required": true, "description": "1-based element index."},
+        "text": {"type": "str", "required": true, "description": "Text to enter."}
+      },
+      "returns": "dict",
+      "irreversible": false,
+      "default_gate": null
+    },
+    {
+      "name": "browser.submit",
+      "description": "Submit a web form or trigger an irreversible web confirmation.",
+      "params": {
+        "n": {"type": "int", "required": true, "description": "1-based submit element index."}
+      },
+      "returns": "dict",
+      "irreversible": true,
+      "default_gate": "G1"
+    },
+    {
+      "name": "uia.focus",
+      "description": "Locate and target a desktop application window by title pattern.",
+      "params": {
+        "window_title": {"type": "str", "required": true, "description": "Window title regex."}
+      },
+      "returns": "dict",
+      "irreversible": false,
+      "default_gate": null
+    },
+    {
+      "name": "uia.click",
+      "description": "Invoke an indexed desktop UI control pattern-first.",
+      "params": {
+        "n": {"type": "int", "required": true, "description": "1-based element index."}
+      },
+      "returns": "dict",
+      "irreversible": false,
+      "default_gate": null
+    },
+    {
+      "name": "uia.type",
+      "description": "Set text on an indexed desktop control pattern-first.",
+      "params": {
+        "n": {"type": "int", "required": true, "description": "1-based element index."},
+        "text": {"type": "str", "required": true, "description": "Text to enter."}
+      },
+      "returns": "dict",
+      "irreversible": false,
+      "default_gate": null
+    }
+  ]
+}
