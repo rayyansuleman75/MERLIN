@@ -64,6 +64,18 @@ class AllProvidersFailedError(PoolError):
         self.attempts = attempts
 
 
+ImageMimeType = Literal["image/png", "image/jpeg", "image/webp"]
+
+
+class ImageAttachment(BaseModel):
+    """Inline image payload for vision-tier calls (OCRV-02, INV-7)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    mime_type: ImageMimeType = "image/png"
+    data_base64: str = Field(min_length=1)
+
+
 class ChatMessage(BaseModel):
     """Single message in a provider-neutral conversation."""
 
@@ -71,6 +83,7 @@ class ChatMessage(BaseModel):
 
     role: MessageRole
     content: str = Field(min_length=1)
+    images: tuple[ImageAttachment, ...] = ()
 
 
 class ChatRequest(BaseModel):
