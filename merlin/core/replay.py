@@ -8,10 +8,11 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict
 
 from merlin.core.audit import AuditStore
+from merlin.core.compact import render_compact_state
 from merlin.core.dsl import interpolate_action, interpolate_value, parse_action
 from merlin.core.gates import EvidencePack, GateQueue, GateRequest
 from merlin.core.kill_switch import KillSwitch
-from merlin.core.loop import ActFn, EventHook, ProbeFn, RunStatus
+from merlin.core.loop import ActFn, EventHook, PerceiveFn, ProbeFn, RunStatus
 from merlin.core.playbook import PlaybookV1
 from merlin.core.verify import VerificationResult, poll_postcondition
 
@@ -42,6 +43,7 @@ class ReplayExecutor:
         kill_switch: KillSwitch,
         act: ActFn,
         probe: ProbeFn,
+        perceive: PerceiveFn | None = None,
         on_event: EventHook | None = None,
         poll_interval_s: float = 0.25,
         poll_timeout_s: float = 10.0,
@@ -51,6 +53,7 @@ class ReplayExecutor:
         self._kill = kill_switch
         self._act = act
         self._probe = probe
+        self._perceive = perceive
         self._on_event = on_event
         self._poll_interval_s = poll_interval_s
         self._poll_timeout_s = poll_timeout_s
@@ -96,6 +99,21 @@ class ReplayExecutor:
                 self._emit("run_halted", {"run_id": run_id, "reason": reason})
                 return report
 
+            current_compact = f"[REPLAY] playbook={playbook.name} step={step.id}"
+            if self._perceive is not None:
+                # Note: Phase 3 RPLY-04 will benchmark this against NFR-2 (p50 <= 150 ms).
+                try:
+                    raw_state = await self._perceive()
+                    rendered = render_compact_state(raw_state)
+                    current_compact = rendered.text
+                except Exception as exc:
+                    err_detail = f"{type(exc).__name__}: {exc}"
+                    current_compact = f"[PERCEIVE FAILED] {err_detail}"
+                    self._emit(
+                        "replay_perceive_failed",
+                        {"run_id": run_id, "step_id": step.id, "error": err_detail},
+                    )
+
             bound_action = interpolate_action(step.action, ctx)
             gate_id: str | None = None
 
@@ -109,6 +127,7 @@ class ReplayExecutor:
                         step_index=idx,
                         kind=kind,
                         evidence=EvidencePack(
+                            compact_state=current_compact,
                             intended_action=bound_action.model_dump_json(),
                             diff_summary=f"Playbook {playbook.name} step {step.id}",
                             reason="Preserved gate from distilled playbook",
@@ -161,7 +180,7 @@ class ReplayExecutor:
             self._audit.append_step(
                 run_id=run_id,
                 step_index=idx,
-                compact_state=f"[REPLAY] playbook={playbook.name} step={step.id}",
+                compact_state=current_compact,
                 action_json=bound_action.model_dump_json(),
                 result_json=result.model_dump_json(),
                 verify_json=verify_res.model_dump_json(),

@@ -27,6 +27,8 @@ Format: *chose X over Y because Z; revisit-if W.*
 - **ADR-021 (2026-12-21) — Stdlib `argparse` & ANSI-free CLI renderer (`CLI-01..02`):** Chose Python stdlib `argparse` + plain-text flushed streaming over adding `click`/`rich` to stay lean (`NFR-4`), keep `environment.lock` minimal, and produce clean capturable evidence transcripts for `GM-1`; revisit-if rich terminal interactivity is needed in Phase 2 (`CLI-03..05`).
 - **ADR-022 (2026-12-21) — `PlaybookV1` + SQLite `TrajectoryStore` (`DIST-01/02`, `RPLY-01`):** Chose SQLite `run_trajectories` for `(compact, action, verify)` persistence and a dedicated zero-LLM `ReplayExecutor` decoupled from `ModelRouter` (making accidental LLM calls physically impossible during replay).
 - **ADR-023 (2026-12-21) — Action DSL v1 Frozen (`DSL-05`):** Action DSL v1 (`DSL_VERSION = 1`, `DSL_FROZEN = True`, 15 verbs) is frozen at Phase 1 exit; all future DSL changes must be strictly additive (no altered verb semantics).
+- **ADR-024 (2026-12-21) — Thread-offloaded terminal gate prompt & `dag_to_run_plan` (`CLI-03/05`, `POOL-09`):** Chose an async watcher running `asyncio.to_thread(input)` for interactive `G1-G5` terminal prompts (keeping the asyncio loop non-blocking and upholding `INV-4` on invalid/EOF input) and dynamic `DagPlan -> RunPlan` translation delegating UI element picking to `MultiBodyRuntime.decide()`.
+- **ADR-025 (2026-12-21) — `G4` / `GATE-05` Deferred to Phase 6 (`GM-2` Scope):** Locked `G1`, `G2`, `G3`, and `G5` as the binding `GM-2` (Phase 2) gates; formally deferred `G4` (foreign-playbook first-run gate, `GATE-05`) to Phase 6 (`M6.1`) per Doc 4 `FR-GATE-04` (`Could`) and Doc 3 scheduling.
 
 ## Module Completion Certificates (Doc 3 §12)
 
@@ -35,7 +37,7 @@ Format: *chose X over Y because Z; revisit-if W.*
 - **ADR-010 (2026-12-20) — `POOL` adapters & Dec 2026 free tiers:** Chose generic `httpx` `openai_compat` + `gemini` adapters over heavyweight SDKs/LiteLLM to stay inside `NFR-4` (≤300 MB RAM) and inspect rate-limit headers directly; excluded Cerebras from default `providers.yaml` because its Dec 2026 trial requires a payment method and expires in 30 days (`NFR-5`).
 
 | `BOOT` | 2026-12-20 | `CT-BOOT` (local + `windows-latest` CI) | `docs/evidence/GM0/` | DONE (PR #2, `dc2cb5d`) |
-| `POOL` | 2026-12-20 | `CT-POOL` (`tests/contracts/test_ct_pool.py`) | `POOL-01..08` verified (`735ee7e`) | `M1.1` READY (`POOL-09/10` & `GM-1` demo pending) |
+| `POOL` | 2026-12-20 | `CT-POOL` (`tests/contracts/test_ct_pool.py`) | `POOL-01..09` verified (`735ee7e`) | `M1.1` READY (`POOL-10` burst drill in Ph2)     |
 | `CMPT` | 2026-12-20 | `CT-CMPT` (`tests/contracts/test_ct_cmpt.py`) | `CMPT-01..02` verified (`ff50a4a`) | `M1.2` IN PROGRESS (`CMPT-03` fixtures after `DOM-02`) |
 | `DSL`  | 2026-12-21 | `CT-DSL` (`tests/contracts/test_ct_dsl.py`)   | `DSL-01..05` verified + frozen    | COMPLETE (`DSL_FROZEN = True`)                        |
 | `DOM`  | 2026-12-20 | `CT-DOM` (`tests/contracts/test_ct_dom_cdp.py`) | `DOM-01..03,05` verified (`M1.2`) | `M1.2` IN PROGRESS (`DOM-04` virtualized in Ph2)      |
@@ -47,6 +49,6 @@ Format: *chose X over Y because Z; revisit-if W.*
 | `AUD`  | 2026-12-21 | `CT-AUD` (`tests/contracts/test_ct_ver_gate_aud.py`) | `AUD-01,03` verified (`69bf893`) | `M1.6` IN PROGRESS (`AUD-02` screenshot policy) |
 | `KRN`  | 2026-12-21 | `CT-KRN` (`tests/contracts/test_ct_krn.py`)          | `KRN-01,02,04,05` verified (`bd6d8f8`) | `M1.4` IN PROGRESS (`KRN-03` resume in Ph2) |
 | `PLN`  | 2026-12-21 | `CT-PLN` (`tests/contracts/test_ct_pln.py`)          | `PLN-01..03` verified (`0ec0ace`)   | `M1.3` READY (`PLN-04..06` in Ph2)          |
-| `CLI`  | 2026-12-21 | `test_cli_01_02.py`                                  | `CLI-01..02` verified (`5ff84da`)   | `M1.4` READY (`CLI-03..05` in Ph2)          |
+| `CLI`  | 2026-12-21 | `test_cli_01_02.py` + `test_cli_03_05_live.py`       | `CLI-01..03,05` verified (`M2.2`)   | `M1.4` READY (`CLI-04` kill/resume w/ `KRN-03`) |
 | `DIST` | 2026-12-21 | `CT-DIST` (`tests/contracts/test_ct_dist_rply.py`)   | `DIST-01,02,05` pilot verified      | `M1.5` READY (`DIST-03/04` hardening Ph3)   |
 | `RPLY` | 2026-12-21 | `CT-RPLY` (`tests/contracts/test_ct_dist_rply.py`)   | `RPLY-01` 0-LLM replay verified     | `M1.5` READY (`RPLY-02..04` hardening Ph3)  |
