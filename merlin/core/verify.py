@@ -258,3 +258,137 @@ async def poll_postcondition(
                 elapsed_ms=round(elapsed_s * 1000.0, 2),
             )
         await sleeper(min(poll_interval_s, remaining))
+
+
+LadderStage = Literal["retry", "escalate", "replan", "exhausted"]
+LadderFinal = Literal["passed", "replan", "exhausted"]
+
+
+class LadderHop(BaseModel):
+    """Single logged hop inside the VER-03 retry -> escalate -> replan ladder."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    stage: LadderStage
+    attempt: int = Field(ge=0)
+    detail: str
+    backoff_s: float = Field(default=0.0, ge=0.0)
+
+
+class FailureLadderOutcome(BaseModel):
+    """Complete auditable result of walking the VER-03 verification failure ladder."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    passed: bool
+    final_stage: LadderFinal
+    hops: tuple[LadderHop, ...]
+    last_result: VerificationResult
+
+
+def requires_unverifiable_confirmation(
+    expect: Postcondition | None,
+    *,
+    irreversible: bool = False,
+) -> bool:
+    """FR-VER-04: Non-irreversible actions without postconditions require ask_user confirmation."""
+    return expect is None and not irreversible
+
+
+async def run_failure_ladder(
+    attempt_fn: Callable[[int], Awaitable[VerificationResult]],
+    *,
+    max_retries: int = 2,
+    backoff_base_s: float = 0.2,
+    escalate_fn: Callable[[VerificationResult], Awaitable[VerificationResult | None]]
+    | None = None,
+    replan_fn: Callable[[VerificationResult, tuple[LadderHop, ...]], Awaitable[bool]]
+    | None = None,
+    sleeper: SleepFn = asyncio.sleep,
+) -> FailureLadderOutcome:
+    """Walk retry (<=2 w/ backoff) -> perception escalation -> replan, logging every hop."""
+    if max_retries < 0 or max_retries > 2:
+        raise ValueError("max_retries must be in [0, 2] per FR-VER-03")
+    if backoff_base_s < 0.0:
+        raise ValueError("backoff_base_s must be >= 0")
+
+    hops: list[LadderHop] = []
+    last_res = await attempt_fn(0)
+    if last_res.passed:
+        return FailureLadderOutcome(
+            passed=True,
+            final_stage="passed",
+            hops=tuple(hops),
+            last_result=last_res,
+        )
+
+    for retry_idx in range(1, max_retries + 1):
+        delay = backoff_base_s * (2 ** (retry_idx - 1))
+        hops.append(
+            LadderHop(
+                stage="retry",
+                attempt=retry_idx,
+                detail=last_res.reason,
+                backoff_s=round(delay, 4),
+            )
+        )
+        if delay > 0.0:
+            await sleeper(delay)
+        last_res = await attempt_fn(retry_idx)
+        if last_res.passed:
+            return FailureLadderOutcome(
+                passed=True,
+                final_stage="passed",
+                hops=tuple(hops),
+                last_result=last_res,
+            )
+
+    if escalate_fn is not None:
+        hops.append(
+            LadderHop(
+                stage="escalate",
+                attempt=max_retries + 1,
+                detail=f"Escalating perception after retries failed: {last_res.reason}",
+            )
+        )
+        esc_res = await escalate_fn(last_res)
+        if esc_res is not None:
+            last_res = esc_res
+            if last_res.passed:
+                return FailureLadderOutcome(
+                    passed=True,
+                    final_stage="passed",
+                    hops=tuple(hops),
+                    last_result=last_res,
+                )
+
+    if replan_fn is not None:
+        hops.append(
+            LadderHop(
+                stage="replan",
+                attempt=max_retries + 2,
+                detail=f"Triggering replan after escalation failed: {last_res.reason}",
+            )
+        )
+        replanned = await replan_fn(last_res, tuple(hops))
+        if replanned:
+            return FailureLadderOutcome(
+                passed=False,
+                final_stage="replan",
+                hops=tuple(hops),
+                last_result=last_res,
+            )
+
+    hops.append(
+        LadderHop(
+            stage="exhausted",
+            attempt=max_retries + 3,
+            detail=f"Verification ladder exhausted: {last_res.reason}",
+        )
+    )
+    return FailureLadderOutcome(
+        passed=False,
+        final_stage="exhausted",
+        hops=tuple(hops),
+        last_result=last_res,
+    )
