@@ -58,10 +58,14 @@ def build_default_adapter(config: ProviderConfig) -> LLMProvider:
     raise ValueError(f"Unsupported adapter kind: {config.adapter!r}")
 
 
+_EST_TOKENS_PER_IMAGE = 258
+
+
 def estimate_request_tokens(request: ChatRequest) -> int:
-    """Conservative ~4 chars/token estimate for pre-flight TPM bucket budgeting."""
+    """Conservative token estimate (~4 chars/token + inline image tiles) for TPM budgeting."""
     char_count = sum(len(msg.content) for msg in request.messages)
-    return max(1, (char_count + 3) // 4)
+    image_count = sum(len(msg.images) for msg in request.messages)
+    return max(1, (char_count + 3) // 4 + image_count * _EST_TOKENS_PER_IMAGE)
 
 
 class ModelRouter:
@@ -132,10 +136,21 @@ class ModelRouter:
         if not candidates:
             raise AllProvidersFailedError(tier, (("<none>", "No enabled providers in tier"),))
 
+        needs_vision = any(msg.images for msg in request.messages)
         est_tokens = estimate_request_tokens(request)
         hops: list[CascadeHop] = []
 
         for cfg in candidates:
+            if needs_vision and not cfg.supports_vision:
+                hops.append(
+                    CascadeHop(
+                        cfg.id,
+                        cfg.model,
+                        "NoVisionSupport",
+                        "Provider does not accept image attachments",
+                    )
+                )
+                continue
             if not self._is_healthy(cfg.id):
                 hops.append(
                     CascadeHop(

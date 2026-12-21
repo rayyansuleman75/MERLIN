@@ -60,10 +60,17 @@ class GeminiAdapter:
         contents: list[dict[str, Any]] = []
         for msg in request.messages:
             if msg.role == "system":
+                if msg.images:
+                    raise ValueError("Gemini systemInstruction does not accept image attachments")
                 system_parts.append({"text": msg.content})
             else:
                 gemini_role = "model" if msg.role == "assistant" else "user"
-                contents.append({"role": gemini_role, "parts": [{"text": msg.content}]})
+                msg_parts: list[dict[str, Any]] = [{"text": msg.content}]
+                for img in msg.images:
+                    msg_parts.append(
+                        {"inlineData": {"mimeType": img.mime_type, "data": img.data_base64}}
+                    )
+                contents.append({"role": gemini_role, "parts": msg_parts})
 
         gen_config: dict[str, Any] = {"temperature": request.temperature}
         if request.max_tokens is not None:
