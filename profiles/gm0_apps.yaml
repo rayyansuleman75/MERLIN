@@ -1,0 +1,163 @@
+version: 1
+profiles:
+  - id: notepad
+    display_name: Notepad
+    kind: desktop
+    match_patterns:
+      - "Notepad$"
+    tree_quality: rich
+    preferred_perception: uia
+    supported_patterns: [Invoke, ExpandCollapse, Value, Text, Text2, TextEdit, Scroll, ScrollItem]
+    quirks:
+      - "Mixed WinUI 3 XAML + nested Win32 riched20.dll"
+      - "Typing area is Document(50030) with no AutomationId"
+      - "System32 notepad.exe is a launcher stub exiting immediately"
+      - "Restores unsaved tabs across force-kill restarts"
+    traps:
+      - "Clear text before terminating in automated runs to avoid dirty tab buildup"
+    source: "GM-0 BOOT-07 (#1)"
+
+  - id: calculator
+    display_name: Calculator
+    kind: desktop
+    match_patterns:
+      - "^Calculator$"
+    tree_quality: rich
+    preferred_perception: uia
+    supported_patterns: [Invoke, ScrollItem]
+    quirks:
+      - "Expression readout has IsContentElement=False and IsKeyboardFocusable=False"
+      - "Result Text element exposes InvokePattern"
+    source: "GM-0 BOOT-07 (#2)"
+
+  - id: windows_settings
+    display_name: Windows Settings
+    kind: desktop
+    match_patterns:
+      - "^Settings$"
+    tree_quality: rich
+    preferred_perception: uia
+    supported_patterns: [SelectionItem, Value, Text, Text2, TextEdit, Toggle, ScrollItem]
+    quirks:
+      - "ToggleSwitch reports ControlType Button(50000) with TogglePattern only (no Invoke)"
+      - "Row card Group exposes ScrollItem only"
+    source: "GM-0 BOOT-07 (#3)"
+
+  - id: file_explorer
+    display_name: File Explorer
+    kind: desktop
+    match_patterns:
+      - "File Explorer$"
+    tree_quality: rich
+    preferred_perception: uia
+    supported_patterns: [Value, Text, Text2, TextEdit, Invoke, ExpandCollapse, Scroll, ItemContainer, ScrollItem]
+    quirks:
+      - "Unnamed MenuFlyout and breadcrumb Group (PART_BreadcrumbBar)"
+      - "Duplicate MenuItem Open instances"
+      - "Main file/folder list row not yet sampled in GM-0"
+    source: "GM-0 BOOT-07 (#4)"
+
+  - id: paint
+    display_name: Paint
+    kind: desktop
+    match_patterns:
+      - "Paint$"
+    tree_quality: partial
+    preferred_perception: uia
+    supported_patterns: [Toggle, SelectionItem, Scroll, ItemContainer, ScrollItem]
+    quirks:
+      - "Toolbar controls expose Toggle/SelectionItem patterns"
+      - "Unnamed MenuFlyout wrappers present"
+    traps:
+      - "Drawing canvas (AutomationId image) exposes ScrollItemPattern only; requires OCR/vision"
+    source: "GM-0 BOOT-07 (#5)"
+
+  - id: vscode
+    display_name: VSCode
+    kind: desktop
+    match_patterns:
+      - "Visual Studio Code$"
+    tree_quality: rich
+    preferred_perception: uia
+    supported_patterns: [Invoke, Value, ExpandCollapse, SelectionItem, Selection, Scroll, Text, TextEdit, TextChild, ScrollItem]
+    quirks:
+      - "Manage button exposes ExpandCollapse only (no Invoke)"
+      - "Main code editor surface not yet sampled in GM-0"
+    volatile_id_patterns:
+      - "^list_id_\\d+_\\d+$"
+    source: "GM-0 BOOT-07 (#6)"
+
+  - id: ms_word
+    display_name: MS Word
+    kind: desktop
+    match_patterns:
+      - "- Word$"
+    tree_quality: rich
+    preferred_perception: uia
+    supported_patterns: [Invoke, Toggle, Value, Text, Text2, TextEdit, LegacyIAccessible, ScrollItem]
+    quirks:
+      - "Bold button uses Toggle only"
+      - "Search placeholder leaks into ValuePattern.Value"
+      - "Mixed mso40uiwin32client.dll + mso.dll + RichEdit proxy"
+    traps:
+      - "Document Body lacks ValuePattern and reports IsKeyboardFocusable=False; prefer API/file over GUI"
+    source: "GM-0 BOOT-07 (#7)"
+
+  - id: wikipedia
+    display_name: Wikipedia
+    kind: web
+    match_patterns:
+      - "en.wikipedia.org"
+    tree_quality: rich
+    preferred_perception: dom
+    supported_patterns: [Value, ExpandCollapse, Invoke, Text, Text2, TextChild, ScrollItem]
+    volatile_id_patterns:
+      - "^mw[A-Za-z0-9]{2,}$"
+    quirks:
+      - "Generated Parsoid IDs unstable across page edits"
+    source: "GM-0 BOOT-07 (#8)"
+
+  - id: github
+    display_name: GitHub
+    kind: web
+    match_patterns:
+      - "github.com"
+    tree_quality: rich
+    preferred_perception: dom
+    supported_patterns: [Value, ExpandCollapse, Invoke, Text, Text2, TextChild, ScrollItem]
+    volatile_id_patterns:
+      - "^_R_[A-Za-z0-9_-]+$"
+      - "^_r_[A-Za-z0-9_-]+$"
+    quirks:
+      - "Menu buttons lack InvokePattern"
+      - "Hashed CSS class names (prc-*-*)"
+      - "Public unauthenticated read-only target per ADR-009"
+    source: "GM-0 BOOT-07 (#9)"
+
+  - id: the_internet
+    display_name: the-internet.herokuapp.com
+    kind: web
+    match_patterns:
+      - "the-internet.herokuapp.com"
+    tree_quality: rich
+    preferred_perception: dom
+    supported_patterns: [Invoke, Value, Text, Text2, TextChild, ScrollItem]
+    quirks:
+      - "Clean SSR forms with LabeledBy and AutomationId username/password"
+      - "IsPassword=True must remain masked in logs and compacts (SEC-1)"
+    source: "GM-0 BOOT-07 (#10)"
+
+  - id: toffeeshare
+    display_name: Toffeeshare
+    kind: web
+    match_patterns:
+      - "toffeeshare.com"
+    tree_quality: partial
+    preferred_perception: dom
+    supported_patterns: [Invoke, Value, Window, Transform, ScrollItem, TextChild]
+    quirks:
+      - "Unnamed non-focusable clickable generic dropzone and modal containers"
+    traps:
+      - "Spawns separate-process Win32 #32770 File Upload modal dialog"
+      - "Embedded third-party ads inject >1k-char tracking URLs and Urdu/RTL ad banners"
+    source: "GM-0 BOOT-07 (#11)"
