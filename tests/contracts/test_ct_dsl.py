@@ -5,6 +5,8 @@ from __future__ import annotations
 import pytest
 
 from merlin.core.dsl import (
+    ADDITIVE_VERB_NAMES,
+    ALL_VERB_NAMES,
     DSL_FROZEN,
     DSL_VERSION,
     V1_VERB_NAMES,
@@ -14,6 +16,8 @@ from merlin.core.dsl import (
     DslParseError,
     InvalidArgumentsError,
     MissingParamError,
+    ScreenshotAction,
+    ScrollIntoViewAction,
     TypeAction,
     UnknownVerbError,
     interpolate_action,
@@ -122,3 +126,21 @@ async def test_ct_dsl_executor_dispatch_one_mock_adapter_end_to_end() -> None:
     assert res.output == "Loaded: app://local/page"
     assert res.error is None
     assert res.latency_ms >= 0.0
+
+
+def test_ct_dsl_additive_verbs_preserve_frozen_v1_set() -> None:
+    """Doc 1 §6.3: Post-freeze additions stay additive; V1_VERB_NAMES stays exact 15."""
+    assert len(V1_VERB_NAMES) == 15
+    assert "scroll_into_view" in ADDITIVE_VERB_NAMES
+    assert V1_VERB_NAMES < ALL_VERB_NAMES
+
+    parsed = parse_action("scroll_into_view(7)")
+    assert isinstance(parsed, ScrollIntoViewAction)
+    assert parsed.n == 7
+
+    shot = parse_action({"verb": "screenshot", "note": "crop", "region": [10, 20, 100, 50]})
+    assert isinstance(shot, ScreenshotAction)
+    assert shot.region == (10, 20, 100, 50)
+
+    with pytest.raises(InvalidArgumentsError):
+        parse_action({"verb": "screenshot", "region": [0, 0, 0, 10]})

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -215,11 +217,27 @@ class PlaywrightManager:
             return await self.start()
         return self._page
 
-    async def capture_screenshot(self, destination: Path, *, full_page: bool = True) -> Path:
-        """Capture screenshot to destination path."""
+    async def capture_screenshot(
+        self,
+        destination: Path,
+        *,
+        full_page: bool = True,
+        region: tuple[int, int, int, int] | None = None,
+    ) -> Path:
+        """Capture full-page or cropped region (x, y, width, height) screenshot."""
         p = await self.page()
         destination.parent.mkdir(parents=True, exist_ok=True)
-        await p.screenshot(path=str(destination), full_page=full_page)
+        if region is not None:
+            x, y, width, height = region
+            if x < 0 or y < 0 or width <= 0 or height <= 0:
+                raise ValueError("region must be (x>=0, y>=0, width>0, height>0)")
+            await p.screenshot(
+                path=str(destination),
+                full_page=False,
+                clip={"x": x, "y": y, "width": width, "height": height},
+            )
+        else:
+            await p.screenshot(path=str(destination), full_page=full_page)
         return destination
 
     async def close(self) -> None:
@@ -286,3 +304,51 @@ async def observe_web_page(page: Page) -> CompactPageState:
         elements=tuple(elements),
         window_metadata=(),
     )
+
+
+async def scroll_virtual_list(
+    page: Page,
+    predicate: Callable[[CompactPageState], bool],
+    *,
+    container_selector: str | None = None,
+    step_px: int = 400,
+    max_scrolls: int = 100,
+    settle_s: float = 0.05,
+) -> tuple[CompactPageState, bool]:
+    """Scroll container or window incrementally, re-observing until predicate matches (DOM-04)."""
+    if step_px <= 0:
+        raise ValueError("step_px must be > 0")
+    if max_scrolls < 0:
+        raise ValueError("max_scrolls must be >= 0")
+
+    state = await observe_web_page(page)
+    if predicate(state):
+        return state, True
+
+    for _ in range(max_scrolls):
+        metrics: dict[str, Any] = await page.evaluate(
+            """([sel, delta]) => {
+                if (sel) {
+                    const el = document.querySelector(sel);
+                    if (!el) return { found: false, before: 0, after: 0 };
+                    const before = el.scrollTop;
+                    el.scrollTop = Math.min(el.scrollHeight, before + delta);
+                    return { found: true, before, after: el.scrollTop };
+                }
+                const before = window.scrollY;
+                window.scrollBy(0, delta);
+                return { found: true, before, after: window.scrollY };
+            }""",
+            [container_selector, step_px],
+        )
+        if not bool(metrics.get("found", False)):
+            raise LookupError(f"Scroll container not found: {container_selector!r}")
+        if settle_s > 0:
+            await asyncio.sleep(settle_s)
+        state = await observe_web_page(page)
+        if predicate(state):
+            return state, True
+        if float(metrics["after"]) <= float(metrics["before"]):
+            break
+
+    return state, False

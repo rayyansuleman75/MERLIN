@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>SPA Initial</title>
+  </head>
+  <body>
+    <button id="btn-nav" type="button">Navigate Hash</button>
+    <button id="btn-title" type="button">Update Title</button>
+    <button id="btn-elem" type="button">Mount Banner</button>
+    <button id="btn-val" type="button">Update Status</button>
+    <input id="status-field" aria-label="Status Field" value="PENDING" />
+    <a
+      id="dl-link"
+      href="data:text/csv;charset=utf-8,col1%2Ccol2%0A1%2C2%0A"
+      download="report.csv"
+    >Download Report</a>
+    <script>
+      document.getElementById("btn-nav").addEventListener("click", () => {
+        setTimeout(() => { window.location.hash = "#/dashboard"; }, 150);
+      });
+      document.getElementById("btn-title").addEventListener("click", () => {
+        setTimeout(() => { document.title = "SPA Ready"; }, 150);
+      });
+      document.getElementById("btn-elem").addEventListener("click", () => {
+        setTimeout(() => {
+          const div = document.createElement("div");
+          div.id = "async-banner";
+          div.textContent = "Loaded";
+          document.body.appendChild(div);
+        }, 150);
+      });
+      document.getElementById("btn-val").addEventListener("click", () => {
+        setTimeout(() => {
+          document.getElementById("status-field").value = "COMPLETE";
+        }, 150);
+      });
+    </script>
+  </body>
+</html>

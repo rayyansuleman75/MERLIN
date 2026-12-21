@@ -9,7 +9,7 @@ from typing import Any
 
 from pydantic import TypeAdapter, ValidationError
 
-from merlin.core.dsl.models import V1_VERB_NAMES, Action, ActionBase
+from merlin.core.dsl.models import ALL_VERB_NAMES, Action, ActionBase
 
 _ACTION_ADAPTER: TypeAdapter[Action] = TypeAdapter(Action)
 _CALL_SYNTAX_RE = re.compile(r"^([a-z0-9_.]+)\((.*)\)$", re.DOTALL | re.IGNORECASE)
@@ -89,7 +89,7 @@ def _parse_call_syntax(text: str) -> dict[str, Any]:
         payload = _map_fs_positional(verb_name, pos_vals, kw_vals)
         return _parse_fs_verb(verb_name, payload)
 
-    if verb_name not in V1_VERB_NAMES:
+    if verb_name not in ALL_VERB_NAMES:
         raise UnknownVerbError(f"Unknown action verb: {verb_name!r}")
 
     return _map_positional_args(verb_name, pos_vals, kw_vals)
@@ -127,6 +127,7 @@ def _map_positional_args(verb: str, pos: list[Any], kws: dict[str, Any]) -> dict
         "select": ["n", "option"],
         "press": ["key"],
         "scroll": ["direction", "amount"],
+        "scroll_into_view": ["n"],
         "navigate": ["url"],
         "launch": ["app"],
         "read": ["n"],
@@ -179,7 +180,7 @@ def parse_action(raw: Any) -> Action:
     else:
         data["verb"] = verb
 
-    if verb not in V1_VERB_NAMES:
+    if verb not in ALL_VERB_NAMES:
         raise UnknownVerbError(f"Unknown action verb: {verb!r}")
 
     # Flatten nested 'args' if supplied in wrapper shape

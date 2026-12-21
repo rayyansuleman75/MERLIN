@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 DSL_VERSION: Literal[1] = 1
 DSL_FROZEN: Literal[True] = True
@@ -50,6 +50,13 @@ class ScrollAction(ActionBase):
     amount: int = Field(default=1, ge=1, description="Scroll step count")
 
 
+class ScrollIntoViewAction(ActionBase):
+    """Additive v1.x verb (Doc 1 §6.3): scroll element n into view."""
+
+    verb: Literal["scroll_into_view"] = "scroll_into_view"
+    n: int = Field(ge=1, description="1-based element ID from compact state")
+
+
 class NavigateAction(ActionBase):
     verb: Literal["navigate"] = "navigate"
     url: str = Field(min_length=1, description="Target destination address")
@@ -75,6 +82,23 @@ class WaitUntilAction(ActionBase):
 class ScreenshotAction(ActionBase):
     verb: Literal["screenshot"] = "screenshot"
     note: str = Field(default="", description="Audit annotation for the capture")
+    region: tuple[int, int, int, int] | None = Field(
+        default=None,
+        description="Optional crop region (x, y, width, height) in CSS pixels",
+    )
+
+    @field_validator("region")
+    @classmethod
+    def _validate_region(
+        cls,
+        value: tuple[int, int, int, int] | None,
+    ) -> tuple[int, int, int, int] | None:
+        if value is None:
+            return None
+        x, y, width, height = value
+        if x < 0 or y < 0 or width <= 0 or height <= 0:
+            raise ValueError("region must be (x>=0, y>=0, width>0, height>0)")
+        return value
 
 
 class AskUserAction(ActionBase):
@@ -114,6 +138,7 @@ Action = Annotated[
     | SelectAction
     | PressAction
     | ScrollAction
+    | ScrollIntoViewAction
     | NavigateAction
     | LaunchAction
     | ReadAction
@@ -146,6 +171,10 @@ V1_VERB_NAMES: frozenset[str] = frozenset(
         "fail",
     }
 )
+
+# Strictly additive post-freeze verbs (Doc 1 §6.3); V1_VERB_NAMES stays exact 15.
+ADDITIVE_VERB_NAMES: frozenset[str] = frozenset({"scroll_into_view"})
+ALL_VERB_NAMES: frozenset[str] = V1_VERB_NAMES | ADDITIVE_VERB_NAMES
 
 
 class ResultEnvelope(BaseModel):
