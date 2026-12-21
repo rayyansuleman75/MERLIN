@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sqlite3
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
@@ -269,3 +269,204 @@ class GateQueue:
                 self._waiters.pop(gate_id, None)
                 return record.decision
             event.clear()
+
+
+class BatchItem(BaseModel):
+    """Single row/item inside a G2 batch manifest (FR-GATE-02)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    index: int = Field(ge=0)
+    summary: str = Field(min_length=1)
+    size_bytes: int = Field(default=0, ge=0)
+    collision: bool = False
+    anomaly: str | None = None
+
+
+class BatchManifest(BaseModel):
+    """Structured batch summary preserving per-item gates for anomalous rows (FR-GATE-02)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    diff_summary: str = Field(min_length=1)
+    items: tuple[BatchItem, ...] = Field(min_length=1)
+
+    @property
+    def total_count(self) -> int:
+        return len(self.items)
+
+    @property
+    def collision_count(self) -> int:
+        return sum(1 for item in self.items if item.collision)
+
+    @property
+    def anomaly_count(self) -> int:
+        return sum(1 for item in self.items if item.anomaly is not None or item.collision)
+
+    @property
+    def total_size_bytes(self) -> int:
+        return sum(item.size_bytes for item in self.items)
+
+    def anomalous_indices(self) -> tuple[int, ...]:
+        return tuple(
+            item.index for item in self.items if item.anomaly is not None or item.collision
+        )
+
+    def to_evidence_dict(self) -> dict[str, Any]:
+        return {
+            "total_count": self.total_count,
+            "collision_count": self.collision_count,
+            "anomaly_count": self.anomaly_count,
+            "total_size_bytes": self.total_size_bytes,
+            "anomalous_indices": list(self.anomalous_indices()),
+            "diff_summary": self.diff_summary,
+            "items": [item.model_dump() for item in self.items],
+        }
+
+
+def build_g1_request(
+    *,
+    gate_id: str,
+    run_id: str,
+    step_index: int,
+    intended_action: str,
+    diff_summary: str,
+    compact_state: str = "",
+    screenshot_path: str | None = None,
+    reason: str = "Irreversible action requires human approval (G1)",
+) -> GateRequest:
+    """Build a G1 irreversible-action gate request (FR-GATE-01)."""
+    return GateRequest(
+        gate_id=gate_id,
+        run_id=run_id,
+        step_index=step_index,
+        kind="G1",
+        evidence=EvidencePack(
+            compact_state=compact_state,
+            intended_action=intended_action,
+            diff_summary=diff_summary,
+            screenshot_path=screenshot_path,
+            reason=reason,
+        ),
+    )
+
+
+def build_g2_request(
+    *,
+    gate_id: str,
+    run_id: str,
+    step_index: int,
+    intended_action: str,
+    manifest: BatchManifest,
+    compact_state: str = "",
+    screenshot_path: str | None = None,
+) -> GateRequest:
+    """Build a G2 batch-release gate request containing full manifest diff (FR-GATE-02)."""
+    return GateRequest(
+        gate_id=gate_id,
+        run_id=run_id,
+        step_index=step_index,
+        kind="G2",
+        evidence=EvidencePack(
+            compact_state=compact_state,
+            intended_action=intended_action,
+            diff_summary=manifest.diff_summary,
+            screenshot_path=screenshot_path,
+            manifest=manifest.to_evidence_dict(),
+            reason=f"Batch release ({manifest.total_count} items, "
+            f"{manifest.anomaly_count} anomalous)",
+        ),
+    )
+
+
+def resolve_g2_release(
+    decision: GateDecision,
+    manifest: BatchManifest,
+) -> tuple[list[int], list[int]]:
+    """Split a G2 decision into (approved_indices, per_item_gate_indices).
+
+    Anomalous or colliding rows ALWAYS remain in per_item_gate_indices even under approve.
+    """
+    if decision.outcome == "abort":
+        return ([], [])
+
+    all_indices = [item.index for item in manifest.items]
+    anomalous = set(manifest.anomalous_indices())
+
+    if decision.outcome == "edit" and decision.edited_action is not None:
+        raw_subset = decision.edited_action.get("approved_indices")
+        if not isinstance(raw_subset, list):
+            raise ValueError("G2 edit decision must include list field 'approved_indices'")
+        valid_set = set(all_indices)
+        chosen = [int(i) for i in raw_subset if int(i) in valid_set]
+        approved = [i for i in chosen if i not in anomalous]
+        per_item = [i for i in chosen if i in anomalous]
+        return (approved, per_item)
+
+    approved = [i for i in all_indices if i not in anomalous]
+    per_item = [i for i in all_indices if i in anomalous]
+    return (approved, per_item)
+
+
+def build_g3_request(
+    *,
+    gate_id: str,
+    run_id: str,
+    step_index: int,
+    intended_action: str,
+    candidates: Sequence[dict[str, Any]],
+    reason: str = "Multiple candidate targets require disambiguation (G3)",
+) -> GateRequest:
+    """Build a G3 ambiguity-disambiguation gate request (FR-GATE-03)."""
+    if not candidates:
+        raise ValueError("G3 gate request requires at least one candidate")
+    return GateRequest(
+        gate_id=gate_id,
+        run_id=run_id,
+        step_index=step_index,
+        kind="G3",
+        evidence=EvidencePack(
+            intended_action=intended_action,
+            candidates=tuple(dict(c) for c in candidates),
+            reason=reason,
+        ),
+    )
+
+
+def build_g5_captcha_request(
+    *,
+    gate_id: str,
+    run_id: str,
+    step_index: int,
+    screenshot_path: str,
+    compact_state: str = "",
+    challenge_note: str = "CAPTCHA challenge detected; human answer required (no auto-solving)",
+) -> GateRequest:
+    """Build a G5 CAPTCHA human-handoff gate request (FR-GATE-05)."""
+    if not screenshot_path.strip():
+        raise ValueError("G5 CAPTCHA handoff requires a non-empty screenshot_path")
+    return GateRequest(
+        gate_id=gate_id,
+        run_id=run_id,
+        step_index=step_index,
+        kind="G5",
+        evidence=EvidencePack(
+            compact_state=compact_state,
+            intended_action="captcha_handoff(human_answer)",
+            screenshot_path=screenshot_path.strip(),
+            reason=challenge_note,
+        ),
+    )
+
+
+def extract_g5_human_answer(decision: GateDecision) -> str | None:
+    """Extract operator-supplied CAPTCHA answer from a G5 decision (None on abort)."""
+    if decision.outcome == "abort":
+        return None
+    if decision.edited_action is not None:
+        raw = decision.edited_action.get("captcha_answer")
+        if isinstance(raw, str) and raw.strip():
+            return raw.strip()
+    if decision.note.strip():
+        return decision.note.strip()
+    raise ValueError("G5 CAPTCHA decision requires a non-empty human answer")

@@ -23,6 +23,7 @@ from merlin.core.verify import (
     Postcondition,
     VerificationResult,
     poll_postcondition,
+    requires_unverifiable_confirmation,
 )
 
 KernelState = Literal[
@@ -267,6 +268,7 @@ class KernelLoop:
         on_event: EventHook | None = None,
         poll_interval_s: float = 0.25,
         poll_timeout_s: float = 10.0,
+        require_postcondition: bool = False,
     ) -> None:
         self._audit = audit_store
         self._gates = gate_queue
@@ -280,6 +282,7 @@ class KernelLoop:
         self._on_event = on_event
         self._poll_interval_s = poll_interval_s
         self._poll_timeout_s = poll_timeout_s
+        self._require_postcondition = require_postcondition
         self.machine = KernelStateMachine("IDLE")
 
     def _emit(self, event_type: str, payload: dict[str, Any]) -> None:
@@ -373,19 +376,56 @@ class KernelLoop:
         self._emit("run_finished", {"run_id": run_id, "status": status})
         return report
 
+    async def resume_plan(self, *, run_id: str, plan: RunPlan) -> RunReport:
+        """Resume a halted/interrupted run idempotently from its last checkpoint (KRN-03, R13)."""
+        ckpt = self._checkpoints.load(run_id)
+        if ckpt is None:
+            raise KeyError(f"No checkpoint found for run_id: {run_id!r}")
+        return await self._run_steps(
+            run_id=run_id,
+            plan=plan,
+            initial_completed=list(ckpt.completed_steps),
+            initial_last_verified=ckpt.last_verified_step_index,
+            is_resume=True,
+        )
+
     async def execute_plan(self, *, run_id: str, plan: RunPlan) -> RunReport:
         """Run a validated plan end-to-end with blocking gates, verification, and audit trail."""
+        return await self._run_steps(
+            run_id=run_id,
+            plan=plan,
+            initial_completed=[],
+            initial_last_verified=None,
+            is_resume=False,
+        )
+
+    async def _run_steps(
+        self,
+        *,
+        run_id: str,
+        plan: RunPlan,
+        initial_completed: list[int],
+        initial_last_verified: int | None,
+        is_resume: bool,
+    ) -> RunReport:
         t0 = time.perf_counter()
-        completed: list[int] = []
+        completed: list[int] = list(initial_completed)
+        completed_set: set[int] = set(completed)
         failed_count = 0
-        last_verified: int | None = None
+        last_verified: int | None = initial_last_verified
         trajectory_count = 0
 
-        self._audit.start_run(
-            run_id=run_id,
-            task_text=plan.task_text,
-            plan_json=plan.model_dump_json(),
-        )
+        if not is_resume:
+            self._audit.start_run(
+                run_id=run_id,
+                task_text=plan.task_text,
+                plan_json=plan.model_dump_json(),
+            )
+        else:
+            self._emit(
+                "run_resumed",
+                {"run_id": run_id, "skipped_steps": sorted(completed_set)},
+            )
         self.machine.transition("PLANNING")
         if self._kill.is_triggered():
             return self._halt_and_report(
@@ -415,6 +455,8 @@ class KernelLoop:
         self.machine.transition("EXECUTING")
 
         for step in plan.steps:
+            if step.step_index in completed_set:
+                continue
             if self._kill.is_triggered():
                 return self._halt_and_report(
                     run_id=run_id,
@@ -435,8 +477,16 @@ class KernelLoop:
             )
             gate_id: str | None = None
 
-            if step.irreversible or step.gate_kind is not None:
+            needs_unverified_gate = self._require_postcondition and (
+                requires_unverifiable_confirmation(step.expect, irreversible=step.irreversible)
+            )
+            if step.irreversible or step.gate_kind is not None or needs_unverified_gate:
                 gate_kind: GateKind = step.gate_kind or "G1"
+                gate_reason = (
+                    "Unverifiable action requires ask_user confirmation (FR-VER-04)"
+                    if needs_unverified_gate and not step.irreversible and step.gate_kind is None
+                    else "Required safety gate before step execution"
+                )
                 gate_id = f"{run_id}-s{step.step_index}-{gate_kind}"
                 self.machine.transition("GATE_WAIT")
                 self._gates.open_gate(
@@ -449,7 +499,7 @@ class KernelLoop:
                             compact_state=rendered.text,
                             intended_action=action.model_dump_json(),
                             diff_summary=step.description,
-                            reason="Required safety gate before step execution",
+                            reason=gate_reason,
                         ),
                     )
                 )
