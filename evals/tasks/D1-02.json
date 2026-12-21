@@ -1,0 +1,37 @@
+{
+  "id": "D1-02",
+  "category": "desktop",
+  "target_class": "D1",
+  "target_ref": "Notepad",
+  "goal": "Insert Urdu/RTL text into Notepad and verify intact Unicode read-back (C-8).",
+  "params": {
+    "text": "$row.urdu_text"
+  },
+  "expected_gates": [],
+  "success_definition": "Urdu/RTL string matches byte-for-byte on read-back.",
+  "steps": [
+    {
+      "step_index": 0,
+      "description": "Focus Notepad",
+      "tool": "uia.focus",
+      "args": {
+        "window_title": "Notepad"
+      },
+      "irreversible": false,
+      "gate_kind": null,
+      "expect_kind": null
+    },
+    {
+      "step_index": 1,
+      "description": "Type Urdu text",
+      "tool": "uia.type",
+      "args": {
+        "n": 1,
+        "text": "$row.urdu_text"
+      },
+      "irreversible": false,
+      "gate_kind": null,
+      "expect_kind": "value_matches"
+    }
+  ]
+}

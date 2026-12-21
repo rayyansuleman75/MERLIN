@@ -1,0 +1,34 @@
+{
+  "id": "W1-03",
+  "category": "web",
+  "target_class": "W1",
+  "target_ref": "the-internet.herokuapp.com/checkboxes",
+  "goal": "Toggle first checkbox on W1 checkboxes page and verify state flip.",
+  "params": {},
+  "expected_gates": [],
+  "success_definition": "Checkbox checked state flips from unchecked to checked.",
+  "steps": [
+    {
+      "step_index": 0,
+      "description": "Open checkboxes",
+      "tool": "browser.navigate",
+      "args": {
+        "url": "https://the-internet.herokuapp.com/checkboxes"
+      },
+      "irreversible": false,
+      "gate_kind": null,
+      "expect_kind": "url_contains"
+    },
+    {
+      "step_index": 1,
+      "description": "Toggle checkbox 1",
+      "tool": "browser.click",
+      "args": {
+        "n": 1
+      },
+      "irreversible": false,
+      "gate_kind": null,
+      "expect_kind": "element_state"
+    }
+  ]
+}

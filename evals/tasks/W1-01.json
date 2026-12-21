@@ -1,0 +1,63 @@
+{
+  "id": "W1-01",
+  "category": "web",
+  "target_class": "W1",
+  "target_ref": "the-internet.herokuapp.com/login",
+  "goal": "Sign in on W1 demo login form with password masking and G1 gate on submit.",
+  "params": {
+    "username": "$row.username",
+    "password": "$row.password"
+  },
+  "expected_gates": [
+    "G1"
+  ],
+  "success_definition": "Redirected to /secure after operator approves G1 submit.",
+  "steps": [
+    {
+      "step_index": 0,
+      "description": "Open login page",
+      "tool": "browser.navigate",
+      "args": {
+        "url": "https://the-internet.herokuapp.com/login"
+      },
+      "irreversible": false,
+      "gate_kind": null,
+      "expect_kind": "url_contains"
+    },
+    {
+      "step_index": 1,
+      "description": "Enter username",
+      "tool": "browser.type",
+      "args": {
+        "n": 1,
+        "text": "$row.username"
+      },
+      "irreversible": false,
+      "gate_kind": null,
+      "expect_kind": null
+    },
+    {
+      "step_index": 2,
+      "description": "Enter password",
+      "tool": "browser.type",
+      "args": {
+        "n": 2,
+        "text": "$row.password"
+      },
+      "irreversible": false,
+      "gate_kind": null,
+      "expect_kind": null
+    },
+    {
+      "step_index": 3,
+      "description": "Submit login",
+      "tool": "browser.submit",
+      "args": {
+        "n": 3
+      },
+      "irreversible": true,
+      "gate_kind": "G1",
+      "expect_kind": "url_contains"
+    }
+  ]
+}

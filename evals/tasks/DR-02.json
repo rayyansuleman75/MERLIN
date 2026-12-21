@@ -1,0 +1,41 @@
+{
+  "id": "DR-02",
+  "category": "drift",
+  "target_class": "W2",
+  "target_ref": "demo.playwright.dev/todomvc",
+  "goal": "Replay TodoMVC add step after deliberate placeholder/selector attribute drift.",
+  "params": {
+    "item": "$row.item"
+  },
+  "expected_gates": [],
+  "drift_mutation": {
+    "kind": "selector_change",
+    "target": "new-todo-input"
+  },
+  "success_definition": "Input re-located by fingerprint healing during Phase 3 rig.",
+  "steps": [
+    {
+      "step_index": 0,
+      "description": "Open TodoMVC",
+      "tool": "browser.navigate",
+      "args": {
+        "url": "https://demo.playwright.dev/todomvc"
+      },
+      "irreversible": false,
+      "gate_kind": null,
+      "expect_kind": "url_contains"
+    },
+    {
+      "step_index": 1,
+      "description": "Type into drifted input",
+      "tool": "browser.type",
+      "args": {
+        "n": 1,
+        "text": "$row.item"
+      },
+      "irreversible": false,
+      "gate_kind": null,
+      "expect_kind": "element_state"
+    }
+  ]
+}

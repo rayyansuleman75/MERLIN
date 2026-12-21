@@ -1,0 +1,29 @@
+{
+  "id": "D1-03",
+  "category": "desktop",
+  "target_class": "D1",
+  "target_ref": "local_fs",
+  "goal": "Cross-volume copy -> verify -> delete-source move with G1 approval.",
+  "params": {
+    "src": "$row.src",
+    "dst": "$row.dst"
+  },
+  "expected_gates": [
+    "G1"
+  ],
+  "success_definition": "Destination size/hash matches source; source removed after G1.",
+  "steps": [
+    {
+      "step_index": 0,
+      "description": "Move file safely",
+      "tool": "fs.move",
+      "args": {
+        "src": "$row.src",
+        "dst": "$row.dst"
+      },
+      "irreversible": true,
+      "gate_kind": "G1",
+      "expect_kind": "file_exists"
+    }
+  ]
+}

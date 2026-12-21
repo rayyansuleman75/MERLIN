@@ -1,0 +1,41 @@
+{
+  "id": "DR-01",
+  "category": "drift",
+  "target_class": "W1",
+  "target_ref": "the-internet.herokuapp.com/login",
+  "goal": "Replay W1 login step after deliberate button label mutation ('Login' -> 'Sign In').",
+  "params": {},
+  "expected_gates": [
+    "G1"
+  ],
+  "drift_mutation": {
+    "kind": "label_change",
+    "from": "Login",
+    "to": "Sign In"
+  },
+  "success_definition": "Target re-located by fingerprint healing during Phase 3 rig.",
+  "steps": [
+    {
+      "step_index": 0,
+      "description": "Open login",
+      "tool": "browser.navigate",
+      "args": {
+        "url": "https://the-internet.herokuapp.com/login"
+      },
+      "irreversible": false,
+      "gate_kind": null,
+      "expect_kind": "url_contains"
+    },
+    {
+      "step_index": 1,
+      "description": "Submit mutated button",
+      "tool": "browser.submit",
+      "args": {
+        "n": 3
+      },
+      "irreversible": true,
+      "gate_kind": "G1",
+      "expect_kind": null
+    }
+  ]
+}

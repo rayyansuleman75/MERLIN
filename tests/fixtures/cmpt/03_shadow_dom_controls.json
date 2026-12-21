@@ -1,0 +1,33 @@
+{
+  "name": "shadow_dom_controls",
+  "max_tokens": 6000,
+  "expected_labels": [
+    "Host Button",
+    "Shadow Input",
+    "Shadow Confirm"
+  ],
+  "state": {
+    "title": "Shadow Host",
+    "url": "https://local.fixture/shadow",
+    "mode": "dom",
+    "elements": [
+      {
+        "role": "button",
+        "label": "Host Button",
+        "interactive": true
+      },
+      {
+        "role": "input",
+        "label": "Shadow Input",
+        "value": "",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Shadow Confirm",
+        "interactive": true
+      }
+    ],
+    "window_metadata": []
+  }
+}

@@ -1,0 +1,34 @@
+{
+  "name": "urdu_rtl_mixed_form",
+  "max_tokens": 6000,
+  "expected_labels": [
+    "???",
+    "??? ??????",
+    "Reference"
+  ],
+  "state": {
+    "title": "Mixed Locale",
+    "url": "https://local.fixture/rtl",
+    "mode": "dom",
+    "elements": [
+      {
+        "role": "input",
+        "label": "???",
+        "value": "",
+        "interactive": true
+      },
+      {
+        "role": "input",
+        "label": "Reference",
+        "value": "REF-101",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "??? ??????",
+        "interactive": true
+      }
+    ],
+    "window_metadata": []
+  }
+}

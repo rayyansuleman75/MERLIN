@@ -1,0 +1,37 @@
+{
+  "id": "D1-01",
+  "category": "desktop",
+  "target_class": "D1",
+  "target_ref": "Notepad",
+  "goal": "Focus Notepad and insert text pattern-first via ValuePattern with read-back.",
+  "params": {
+    "text": "$row.text"
+  },
+  "expected_gates": [],
+  "success_definition": "Document ValuePattern reads back inserted text.",
+  "steps": [
+    {
+      "step_index": 0,
+      "description": "Focus Notepad",
+      "tool": "uia.focus",
+      "args": {
+        "window_title": "Notepad"
+      },
+      "irreversible": false,
+      "gate_kind": null,
+      "expect_kind": null
+    },
+    {
+      "step_index": 1,
+      "description": "Insert text",
+      "tool": "uia.type",
+      "args": {
+        "n": 1,
+        "text": "$row.text"
+      },
+      "irreversible": false,
+      "gate_kind": null,
+      "expect_kind": "value_matches"
+    }
+  ]
+}

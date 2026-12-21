@@ -1,0 +1,27 @@
+{
+  "name": "same_origin_iframe",
+  "max_tokens": 6000,
+  "expected_labels": [
+    "Iframe text",
+    "Iframe Button"
+  ],
+  "state": {
+    "title": "Frame Container",
+    "url": "https://local.fixture/iframe",
+    "mode": "dom",
+    "elements": [
+      {
+        "role": "input",
+        "label": "Iframe text",
+        "value": "",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Iframe Button",
+        "interactive": true
+      }
+    ],
+    "window_metadata": []
+  }
+}

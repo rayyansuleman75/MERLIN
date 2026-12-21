@@ -1,0 +1,42 @@
+{
+  "id": "D1-04",
+  "category": "desktop",
+  "target_class": "D1",
+  "target_ref": "local_fs",
+  "goal": "Detect case-insensitive collision (sunset.jpg vs Sunset.JPG) with G2 batch manifest.",
+  "params": {
+    "src": "$row.src",
+    "dst": "$row.dst"
+  },
+  "expected_gates": [
+    "G2"
+  ],
+  "success_definition": "Collision flagged for per-item review; zero silent overwrite.",
+  "steps": [
+    {
+      "step_index": 0,
+      "description": "Scan destination",
+      "tool": "fs.scan",
+      "args": {
+        "path": "$row.dst",
+        "max_depth": 1
+      },
+      "irreversible": false,
+      "gate_kind": null,
+      "expect_kind": null
+    },
+    {
+      "step_index": 1,
+      "description": "Copy with auto_rename",
+      "tool": "fs.copy",
+      "args": {
+        "src": "$row.src",
+        "dst": "$row.dst",
+        "collision": "auto_rename"
+      },
+      "irreversible": false,
+      "gate_kind": "G2",
+      "expect_kind": "file_exists"
+    }
+  ]
+}
