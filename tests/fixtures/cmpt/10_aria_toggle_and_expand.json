@@ -1,0 +1,41 @@
+{
+  "name": "aria_toggle_and_expand",
+  "max_tokens": 6000,
+  "expected_labels": [
+    "Bluetooth",
+    "File",
+    "Disabled Action"
+  ],
+  "state": {
+    "title": "Settings",
+    "url": null,
+    "mode": "uia",
+    "elements": [
+      {
+        "role": "button",
+        "label": "Bluetooth",
+        "checked": true,
+        "patterns": [
+          "TogglePattern"
+        ],
+        "interactive": true
+      },
+      {
+        "role": "menuitem",
+        "label": "File",
+        "expanded": false,
+        "patterns": [
+          "ExpandCollapsePattern"
+        ],
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Disabled Action",
+        "enabled": false,
+        "interactive": true
+      }
+    ],
+    "window_metadata": []
+  }
+}

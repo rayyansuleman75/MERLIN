@@ -1,0 +1,328 @@
+{
+  "name": "mixed_decorative_and_interactive",
+  "max_tokens": 300,
+  "expected_labels": [
+    "Save",
+    "Export",
+    "Delete"
+  ],
+  "expect_truncated": true,
+  "state": {
+    "title": "Dense Dashboard",
+    "url": "https://github.com/rayyansuleman75/MERLIN",
+    "mode": "dom",
+    "elements": [
+      {
+        "role": "text",
+        "label": "Passive decorative line number 1 content",
+        "interactive": false
+      },
+      {
+        "role": "text",
+        "label": "Passive decorative line number 2 content",
+        "interactive": false
+      },
+      {
+        "role": "text",
+        "label": "Passive decorative line number 3 content",
+        "interactive": false
+      },
+      {
+        "role": "text",
+        "label": "Passive decorative line number 4 content",
+        "interactive": false
+      },
+      {
+        "role": "text",
+        "label": "Passive decorative line number 5 content",
+        "interactive": false
+      },
+      {
+        "role": "text",
+        "label": "Passive decorative line number 6 content",
+        "interactive": false
+      },
+      {
+        "role": "text",
+        "label": "Passive decorative line number 7 content",
+        "interactive": false
+      },
+      {
+        "role": "text",
+        "label": "Passive decorative line number 8 content",
+        "interactive": false
+      },
+      {
+        "role": "text",
+        "label": "Passive decorative line number 9 content",
+        "interactive": false
+      },
+      {
+        "role": "text",
+        "label": "Passive decorative line number 10 content",
+        "interactive": false
+      },
+      {
+        "role": "text",
+        "label": "Passive decorative line number 11 content",
+        "interactive": false
+      },
+      {
+        "role": "text",
+        "label": "Passive decorative line number 12 content",
+        "interactive": false
+      },
+      {
+        "role": "text",
+        "label": "Passive decorative line number 13 content",
+        "interactive": false
+      },
+      {
+        "role": "text",
+        "label": "Passive decorative line number 14 content",
+        "interactive": false
+      },
+      {
+        "role": "text",
+        "label": "Passive decorative line number 15 content",
+        "interactive": false
+      },
+      {
+        "role": "text",
+        "label": "Passive decorative line number 16 content",
+        "interactive": false
+      },
+      {
+        "role": "text",
+        "label": "Passive decorative line number 17 content",
+        "interactive": false
+      },
+      {
+        "role": "text",
+        "label": "Passive decorative line number 18 content",
+        "interactive": false
+      },
+      {
+        "role": "text",
+        "label": "Passive decorative line number 19 content",
+        "interactive": false
+      },
+      {
+        "role": "text",
+        "label": "Passive decorative line number 20 content",
+        "interactive": false
+      },
+      {
+        "role": "text",
+        "label": "Passive decorative line number 21 content",
+        "interactive": false
+      },
+      {
+        "role": "text",
+        "label": "Passive decorative line number 22 content",
+        "interactive": false
+      },
+      {
+        "role": "text",
+        "label": "Passive decorative line number 23 content",
+        "interactive": false
+      },
+      {
+        "role": "text",
+        "label": "Passive decorative line number 24 content",
+        "interactive": false
+      },
+      {
+        "role": "text",
+        "label": "Passive decorative line number 25 content",
+        "interactive": false
+      },
+      {
+        "role": "text",
+        "label": "Passive decorative line number 26 content",
+        "interactive": false
+      },
+      {
+        "role": "text",
+        "label": "Passive decorative line number 27 content",
+        "interactive": false
+      },
+      {
+        "role": "text",
+        "label": "Passive decorative line number 28 content",
+        "interactive": false
+      },
+      {
+        "role": "text",
+        "label": "Passive decorative line number 29 content",
+        "interactive": false
+      },
+      {
+        "role": "text",
+        "label": "Passive decorative line number 30 content",
+        "interactive": false
+      },
+      {
+        "role": "text",
+        "label": "Passive decorative line number 31 content",
+        "interactive": false
+      },
+      {
+        "role": "text",
+        "label": "Passive decorative line number 32 content",
+        "interactive": false
+      },
+      {
+        "role": "text",
+        "label": "Passive decorative line number 33 content",
+        "interactive": false
+      },
+      {
+        "role": "text",
+        "label": "Passive decorative line number 34 content",
+        "interactive": false
+      },
+      {
+        "role": "text",
+        "label": "Passive decorative line number 35 content",
+        "interactive": false
+      },
+      {
+        "role": "text",
+        "label": "Passive decorative line number 36 content",
+        "interactive": false
+      },
+      {
+        "role": "text",
+        "label": "Passive decorative line number 37 content",
+        "interactive": false
+      },
+      {
+        "role": "text",
+        "label": "Passive decorative line number 38 content",
+        "interactive": false
+      },
+      {
+        "role": "text",
+        "label": "Passive decorative line number 39 content",
+        "interactive": false
+      },
+      {
+        "role": "text",
+        "label": "Passive decorative line number 40 content",
+        "interactive": false
+      },
+      {
+        "role": "text",
+        "label": "Passive decorative line number 41 content",
+        "interactive": false
+      },
+      {
+        "role": "text",
+        "label": "Passive decorative line number 42 content",
+        "interactive": false
+      },
+      {
+        "role": "text",
+        "label": "Passive decorative line number 43 content",
+        "interactive": false
+      },
+      {
+        "role": "text",
+        "label": "Passive decorative line number 44 content",
+        "interactive": false
+      },
+      {
+        "role": "text",
+        "label": "Passive decorative line number 45 content",
+        "interactive": false
+      },
+      {
+        "role": "text",
+        "label": "Passive decorative line number 46 content",
+        "interactive": false
+      },
+      {
+        "role": "text",
+        "label": "Passive decorative line number 47 content",
+        "interactive": false
+      },
+      {
+        "role": "text",
+        "label": "Passive decorative line number 48 content",
+        "interactive": false
+      },
+      {
+        "role": "text",
+        "label": "Passive decorative line number 49 content",
+        "interactive": false
+      },
+      {
+        "role": "text",
+        "label": "Passive decorative line number 50 content",
+        "interactive": false
+      },
+      {
+        "role": "text",
+        "label": "Passive decorative line number 51 content",
+        "interactive": false
+      },
+      {
+        "role": "text",
+        "label": "Passive decorative line number 52 content",
+        "interactive": false
+      },
+      {
+        "role": "text",
+        "label": "Passive decorative line number 53 content",
+        "interactive": false
+      },
+      {
+        "role": "text",
+        "label": "Passive decorative line number 54 content",
+        "interactive": false
+      },
+      {
+        "role": "text",
+        "label": "Passive decorative line number 55 content",
+        "interactive": false
+      },
+      {
+        "role": "text",
+        "label": "Passive decorative line number 56 content",
+        "interactive": false
+      },
+      {
+        "role": "text",
+        "label": "Passive decorative line number 57 content",
+        "interactive": false
+      },
+      {
+        "role": "text",
+        "label": "Passive decorative line number 58 content",
+        "interactive": false
+      },
+      {
+        "role": "text",
+        "label": "Passive decorative line number 59 content",
+        "interactive": false
+      },
+      {
+        "role": "button",
+        "label": "Save",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Export",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Delete",
+        "interactive": true
+      }
+    ],
+    "window_metadata": []
+  }
+}

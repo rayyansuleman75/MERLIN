@@ -1,0 +1,27 @@
+{
+  "id": "D1-06",
+  "category": "desktop",
+  "target_class": "D1",
+  "target_ref": "local_fs",
+  "goal": "Quarantine delete target file into .merlin_trash after G1 approval.",
+  "params": {
+    "path": "$row.path"
+  },
+  "expected_gates": [
+    "G1"
+  ],
+  "success_definition": "File moved into .merlin_trash manifest and restorable.",
+  "steps": [
+    {
+      "step_index": 0,
+      "description": "Quarantine file",
+      "tool": "fs.delete",
+      "args": {
+        "path": "$row.path"
+      },
+      "irreversible": true,
+      "gate_kind": "G1",
+      "expect_kind": null
+    }
+  ]
+}

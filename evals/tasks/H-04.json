@@ -1,0 +1,64 @@
+{
+  "id": "H-04",
+  "category": "hybrid",
+  "target_class": "hybrid",
+  "target_ref": "web.search + local_fs + notify",
+  "goal": "Run parallel web search, summarize, save CSV report, and notify after G1.",
+  "params": {
+    "query": "$row.query",
+    "out_csv": "$row.out_csv"
+  },
+  "expected_gates": [
+    "G1"
+  ],
+  "success_definition": "Report CSV exists and notification approved via G1.",
+  "steps": [
+    {
+      "step_index": 0,
+      "description": "Search web",
+      "tool": "web.search",
+      "args": {
+        "query": "$row.query",
+        "limit": 5
+      },
+      "irreversible": false,
+      "gate_kind": null,
+      "expect_kind": null
+    },
+    {
+      "step_index": 1,
+      "description": "Summarize",
+      "tool": "llm.summarize",
+      "args": {
+        "text": "$row.query"
+      },
+      "irreversible": false,
+      "gate_kind": null,
+      "expect_kind": null
+    },
+    {
+      "step_index": 2,
+      "description": "Write CSV",
+      "tool": "xls.write",
+      "args": {
+        "file_path": "$row.out_csv",
+        "rows": []
+      },
+      "irreversible": false,
+      "gate_kind": null,
+      "expect_kind": "file_exists"
+    },
+    {
+      "step_index": 3,
+      "description": "Notify operator",
+      "tool": "notify",
+      "args": {
+        "user": "operator",
+        "text": "Report ready"
+      },
+      "irreversible": true,
+      "gate_kind": "G1",
+      "expect_kind": null
+    }
+  ]
+}

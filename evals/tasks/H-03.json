@@ -1,0 +1,50 @@
+{
+  "id": "H-03",
+  "category": "hybrid",
+  "target_class": "hybrid",
+  "target_ref": "demo.playwright.dev/todomvc + local_fs",
+  "goal": "Capture TodoMVC tasks to CSV and copy safely to archive directory.",
+  "params": {
+    "csv_src": "$row.csv_src",
+    "csv_dst": "$row.csv_dst"
+  },
+  "expected_gates": [],
+  "success_definition": "Verified archive CSV matches source size/hash.",
+  "steps": [
+    {
+      "step_index": 0,
+      "description": "Open TodoMVC",
+      "tool": "browser.navigate",
+      "args": {
+        "url": "https://demo.playwright.dev/todomvc"
+      },
+      "irreversible": false,
+      "gate_kind": null,
+      "expect_kind": "url_contains"
+    },
+    {
+      "step_index": 1,
+      "description": "Write CSV",
+      "tool": "xls.write",
+      "args": {
+        "file_path": "$row.csv_src",
+        "rows": []
+      },
+      "irreversible": false,
+      "gate_kind": null,
+      "expect_kind": "file_exists"
+    },
+    {
+      "step_index": 2,
+      "description": "Archive copy",
+      "tool": "fs.copy",
+      "args": {
+        "src": "$row.csv_src",
+        "dst": "$row.csv_dst"
+      },
+      "irreversible": false,
+      "gate_kind": null,
+      "expect_kind": "file_exists"
+    }
+  ]
+}

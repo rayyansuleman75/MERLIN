@@ -1,0 +1,34 @@
+{
+  "id": "W2-01",
+  "category": "web",
+  "target_class": "W2",
+  "target_ref": "github.com/rayyansuleman75/MERLIN",
+  "goal": "Read public GitHub repository page without authentication.",
+  "params": {},
+  "expected_gates": [],
+  "success_definition": "Repository title and README metadata extracted.",
+  "steps": [
+    {
+      "step_index": 0,
+      "description": "Open public repo",
+      "tool": "browser.navigate",
+      "args": {
+        "url": "https://github.com/rayyansuleman75/MERLIN"
+      },
+      "irreversible": false,
+      "gate_kind": null,
+      "expect_kind": "url_contains"
+    },
+    {
+      "step_index": 1,
+      "description": "Expand Code view",
+      "tool": "browser.click",
+      "args": {
+        "n": 1
+      },
+      "irreversible": false,
+      "gate_kind": null,
+      "expect_kind": null
+    }
+  ]
+}

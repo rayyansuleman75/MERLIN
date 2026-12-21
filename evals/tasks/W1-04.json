@@ -1,0 +1,34 @@
+{
+  "id": "W1-04",
+  "category": "web",
+  "target_class": "W1",
+  "target_ref": "the-internet.herokuapp.com/dynamic_loading/1",
+  "goal": "Trigger async dynamic loading and verify Hello World appears.",
+  "params": {},
+  "expected_gates": [],
+  "success_definition": "Finish banner appears within poll timeout.",
+  "steps": [
+    {
+      "step_index": 0,
+      "description": "Open dynamic loading",
+      "tool": "browser.navigate",
+      "args": {
+        "url": "https://the-internet.herokuapp.com/dynamic_loading/1"
+      },
+      "irreversible": false,
+      "gate_kind": null,
+      "expect_kind": "url_contains"
+    },
+    {
+      "step_index": 1,
+      "description": "Click Start",
+      "tool": "browser.click",
+      "args": {
+        "n": 1
+      },
+      "irreversible": false,
+      "gate_kind": null,
+      "expect_kind": "element_state"
+    }
+  ]
+}

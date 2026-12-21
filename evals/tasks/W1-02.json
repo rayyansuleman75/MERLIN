@@ -1,0 +1,36 @@
+{
+  "id": "W1-02",
+  "category": "web",
+  "target_class": "W1",
+  "target_ref": "the-internet.herokuapp.com/dropdown",
+  "goal": "Select Option 2 in W1 dropdown and verify selected value.",
+  "params": {
+    "option": "Option 2"
+  },
+  "expected_gates": [],
+  "success_definition": "Dropdown value reads back Option 2.",
+  "steps": [
+    {
+      "step_index": 0,
+      "description": "Open dropdown",
+      "tool": "browser.navigate",
+      "args": {
+        "url": "https://the-internet.herokuapp.com/dropdown"
+      },
+      "irreversible": false,
+      "gate_kind": null,
+      "expect_kind": "url_contains"
+    },
+    {
+      "step_index": 1,
+      "description": "Select option",
+      "tool": "browser.click",
+      "args": {
+        "n": 1
+      },
+      "irreversible": false,
+      "gate_kind": null,
+      "expect_kind": "value_matches"
+    }
+  ]
+}

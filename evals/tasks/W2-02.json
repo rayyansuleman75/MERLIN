@@ -1,0 +1,37 @@
+{
+  "id": "W2-02",
+  "category": "web",
+  "target_class": "W2",
+  "target_ref": "github.com/rayyansuleman75/MERLIN",
+  "goal": "Search public repo metadata and export summary rows to CSV.",
+  "params": {
+    "out_csv": "$row.out_csv"
+  },
+  "expected_gates": [],
+  "success_definition": "CSV written with >=1 extracted row.",
+  "steps": [
+    {
+      "step_index": 0,
+      "description": "Open public repo",
+      "tool": "browser.navigate",
+      "args": {
+        "url": "https://github.com/rayyansuleman75/MERLIN"
+      },
+      "irreversible": false,
+      "gate_kind": null,
+      "expect_kind": "url_contains"
+    },
+    {
+      "step_index": 1,
+      "description": "Write CSV",
+      "tool": "xls.write",
+      "args": {
+        "file_path": "$row.out_csv",
+        "rows": []
+      },
+      "irreversible": false,
+      "gate_kind": null,
+      "expect_kind": "file_exists"
+    }
+  ]
+}

@@ -1,0 +1,37 @@
+{
+  "id": "W2-03",
+  "category": "web",
+  "target_class": "W2",
+  "target_ref": "demo.playwright.dev/todomvc",
+  "goal": "Create a new todo item on TodoMVC SPA and verify async render.",
+  "params": {
+    "item": "$row.item"
+  },
+  "expected_gates": [],
+  "success_definition": "Todo item appears in list after Enter.",
+  "steps": [
+    {
+      "step_index": 0,
+      "description": "Open TodoMVC",
+      "tool": "browser.navigate",
+      "args": {
+        "url": "https://demo.playwright.dev/todomvc"
+      },
+      "irreversible": false,
+      "gate_kind": null,
+      "expect_kind": "url_contains"
+    },
+    {
+      "step_index": 1,
+      "description": "Add todo",
+      "tool": "browser.type",
+      "args": {
+        "n": 1,
+        "text": "$row.item"
+      },
+      "irreversible": false,
+      "gate_kind": null,
+      "expect_kind": "element_state"
+    }
+  ]
+}

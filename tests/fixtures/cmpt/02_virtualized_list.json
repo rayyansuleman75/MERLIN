@@ -1,0 +1,773 @@
+{
+  "name": "virtualized_list",
+  "max_tokens": 600,
+  "expected_labels": [
+    "Row 1",
+    "Row 2",
+    "Row 3"
+  ],
+  "expect_truncated": true,
+  "state": {
+    "title": "Virtualized Viewport",
+    "url": "https://local.fixture/virtual",
+    "mode": "dom",
+    "elements": [
+      {
+        "role": "button",
+        "label": "Row 1",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 2",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 3",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 4",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 5",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 6",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 7",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 8",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 9",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 10",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 11",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 12",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 13",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 14",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 15",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 16",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 17",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 18",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 19",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 20",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 21",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 22",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 23",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 24",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 25",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 26",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 27",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 28",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 29",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 30",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 31",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 32",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 33",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 34",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 35",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 36",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 37",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 38",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 39",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 40",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 41",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 42",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 43",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 44",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 45",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 46",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 47",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 48",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 49",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 50",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 51",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 52",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 53",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 54",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 55",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 56",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 57",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 58",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 59",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 60",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 61",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 62",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 63",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 64",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 65",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 66",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 67",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 68",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 69",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 70",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 71",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 72",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 73",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 74",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 75",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 76",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 77",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 78",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 79",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 80",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 81",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 82",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 83",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 84",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 85",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 86",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 87",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 88",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 89",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 90",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 91",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 92",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 93",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 94",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 95",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 96",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 97",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 98",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 99",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 100",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 101",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 102",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 103",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 104",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 105",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 106",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 107",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 108",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 109",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 110",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 111",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 112",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 113",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 114",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 115",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 116",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 117",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 118",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 119",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 120",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 121",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 122",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 123",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 124",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 125",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 126",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 127",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 128",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 129",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 130",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 131",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 132",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 133",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 134",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 135",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 136",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 137",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 138",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 139",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 140",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 141",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 142",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 143",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 144",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 145",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 146",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 147",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 148",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 149",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Row 150",
+        "interactive": true
+      }
+    ],
+    "window_metadata": [
+      [
+        "scroll",
+        "top=0 max=20000"
+      ]
+    ]
+  }
+}

@@ -1,0 +1,253 @@
+{
+  "name": "modal_dialog_session_timer",
+  "max_tokens": 250,
+  "expected_labels": [
+    "Confirm Transfer",
+    "Cancel"
+  ],
+  "expected_meta_substring": "Session expires in 04:12",
+  "expect_truncated": true,
+  "state": {
+    "title": "Confirm Dialog",
+    "url": "https://local.fixture/modal",
+    "mode": "dom",
+    "elements": [
+      {
+        "role": "button",
+        "label": "Confirm Transfer",
+        "interactive": true
+      },
+      {
+        "role": "button",
+        "label": "Cancel",
+        "interactive": true
+      },
+      {
+        "role": "text",
+        "label": "Extra informational row 1 padding text",
+        "interactive": false
+      },
+      {
+        "role": "text",
+        "label": "Extra informational row 2 padding text",
+        "interactive": false
+      },
+      {
+        "role": "text",
+        "label": "Extra informational row 3 padding text",
+        "interactive": false
+      },
+      {
+        "role": "text",
+        "label": "Extra informational row 4 padding text",
+        "interactive": false
+      },
+      {
+        "role": "text",
+        "label": "Extra informational row 5 padding text",
+        "interactive": false
+      },
+      {
+        "role": "text",
+        "label": "Extra informational row 6 padding text",
+        "interactive": false
+      },
+      {
+        "role": "text",
+        "label": "Extra informational row 7 padding text",
+        "interactive": false
+      },
+      {
+        "role": "text",
+        "label": "Extra informational row 8 padding text",
+        "interactive": false
+      },
+      {
+        "role": "text",
+        "label": "Extra informational row 9 padding text",
+        "interactive": false
+      },
+      {
+        "role": "text",
+        "label": "Extra informational row 10 padding text",
+        "interactive": false
+      },
+      {
+        "role": "text",
+        "label": "Extra informational row 11 padding text",
+        "interactive": false
+      },
+      {
+        "role": "text",
+        "label": "Extra informational row 12 padding text",
+        "interactive": false
+      },
+      {
+        "role": "text",
+        "label": "Extra informational row 13 padding text",
+        "interactive": false
+      },
+      {
+        "role": "text",
+        "label": "Extra informational row 14 padding text",
+        "interactive": false
+      },
+      {
+        "role": "text",
+        "label": "Extra informational row 15 padding text",
+        "interactive": false
+      },
+      {
+        "role": "text",
+        "label": "Extra informational row 16 padding text",
+        "interactive": false
+      },
+      {
+        "role": "text",
+        "label": "Extra informational row 17 padding text",
+        "interactive": false
+      },
+      {
+        "role": "text",
+        "label": "Extra informational row 18 padding text",
+        "interactive": false
+      },
+      {
+        "role": "text",
+        "label": "Extra informational row 19 padding text",
+        "interactive": false
+      },
+      {
+        "role": "text",
+        "label": "Extra informational row 20 padding text",
+        "interactive": false
+      },
+      {
+        "role": "text",
+        "label": "Extra informational row 21 padding text",
+        "interactive": false
+      },
+      {
+        "role": "text",
+        "label": "Extra informational row 22 padding text",
+        "interactive": false
+      },
+      {
+        "role": "text",
+        "label": "Extra informational row 23 padding text",
+        "interactive": false
+      },
+      {
+        "role": "text",
+        "label": "Extra informational row 24 padding text",
+        "interactive": false
+      },
+      {
+        "role": "text",
+        "label": "Extra informational row 25 padding text",
+        "interactive": false
+      },
+      {
+        "role": "text",
+        "label": "Extra informational row 26 padding text",
+        "interactive": false
+      },
+      {
+        "role": "text",
+        "label": "Extra informational row 27 padding text",
+        "interactive": false
+      },
+      {
+        "role": "text",
+        "label": "Extra informational row 28 padding text",
+        "interactive": false
+      },
+      {
+        "role": "text",
+        "label": "Extra informational row 29 padding text",
+        "interactive": false
+      },
+      {
+        "role": "text",
+        "label": "Extra informational row 30 padding text",
+        "interactive": false
+      },
+      {
+        "role": "text",
+        "label": "Extra informational row 31 padding text",
+        "interactive": false
+      },
+      {
+        "role": "text",
+        "label": "Extra informational row 32 padding text",
+        "interactive": false
+      },
+      {
+        "role": "text",
+        "label": "Extra informational row 33 padding text",
+        "interactive": false
+      },
+      {
+        "role": "text",
+        "label": "Extra informational row 34 padding text",
+        "interactive": false
+      },
+      {
+        "role": "text",
+        "label": "Extra informational row 35 padding text",
+        "interactive": false
+      },
+      {
+        "role": "text",
+        "label": "Extra informational row 36 padding text",
+        "interactive": false
+      },
+      {
+        "role": "text",
+        "label": "Extra informational row 37 padding text",
+        "interactive": false
+      },
+      {
+        "role": "text",
+        "label": "Extra informational row 38 padding text",
+        "interactive": false
+      },
+      {
+        "role": "text",
+        "label": "Extra informational row 39 padding text",
+        "interactive": false
+      },
+      {
+        "role": "text",
+        "label": "Extra informational row 40 padding text",
+        "interactive": false
+      },
+      {
+        "role": "text",
+        "label": "Extra informational row 41 padding text",
+        "interactive": false
+      },
+      {
+        "role": "text",
+        "label": "Extra informational row 42 padding text",
+        "interactive": false
+      },
+      {
+        "role": "text",
+        "label": "Extra informational row 43 padding text",
+        "interactive": false
+      },
+      {
+        "role": "text",
+        "label": "Extra informational row 44 padding text",
+        "interactive": false
+      }
+    ],
+    "window_metadata": [
+      [
+        "footer",
+        "Session expires in 04:12"
+      ]
+    ]
+  }
+}

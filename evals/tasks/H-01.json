@@ -1,0 +1,60 @@
+{
+  "id": "H-01",
+  "category": "hybrid",
+  "target_class": "hybrid",
+  "target_ref": "the-internet.herokuapp.com + Notepad",
+  "goal": "Read W1 page, write summary CSV, and display note in Notepad.",
+  "params": {
+    "out_csv": "$row.out_csv"
+  },
+  "expected_gates": [],
+  "success_definition": "CSV exists and Notepad reflects extracted summary.",
+  "steps": [
+    {
+      "step_index": 0,
+      "description": "Open W1",
+      "tool": "browser.navigate",
+      "args": {
+        "url": "https://the-internet.herokuapp.com/login"
+      },
+      "irreversible": false,
+      "gate_kind": null,
+      "expect_kind": "url_contains"
+    },
+    {
+      "step_index": 1,
+      "description": "Write CSV",
+      "tool": "xls.write",
+      "args": {
+        "file_path": "$row.out_csv",
+        "rows": []
+      },
+      "irreversible": false,
+      "gate_kind": null,
+      "expect_kind": "file_exists"
+    },
+    {
+      "step_index": 2,
+      "description": "Focus Notepad",
+      "tool": "uia.focus",
+      "args": {
+        "window_title": "Notepad"
+      },
+      "irreversible": false,
+      "gate_kind": null,
+      "expect_kind": null
+    },
+    {
+      "step_index": 3,
+      "description": "Write summary",
+      "tool": "uia.type",
+      "args": {
+        "n": 1,
+        "text": "$row.summary"
+      },
+      "irreversible": false,
+      "gate_kind": null,
+      "expect_kind": "value_matches"
+    }
+  ]
+}

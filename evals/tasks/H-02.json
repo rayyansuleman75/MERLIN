@@ -1,0 +1,59 @@
+{
+  "id": "H-02",
+  "category": "hybrid",
+  "target_class": "hybrid",
+  "target_ref": "github.com + Notepad",
+  "goal": "Summarize public GitHub repo via model pool and paste into Notepad.",
+  "params": {
+    "text": "$row.text"
+  },
+  "expected_gates": [],
+  "success_definition": "Summary generated at $0.00 and verified in Notepad.",
+  "steps": [
+    {
+      "step_index": 0,
+      "description": "Open repo",
+      "tool": "browser.navigate",
+      "args": {
+        "url": "https://github.com/rayyansuleman75/MERLIN"
+      },
+      "irreversible": false,
+      "gate_kind": null,
+      "expect_kind": "url_contains"
+    },
+    {
+      "step_index": 1,
+      "description": "Summarize",
+      "tool": "llm.summarize",
+      "args": {
+        "text": "$row.text"
+      },
+      "irreversible": false,
+      "gate_kind": null,
+      "expect_kind": null
+    },
+    {
+      "step_index": 2,
+      "description": "Focus Notepad",
+      "tool": "uia.focus",
+      "args": {
+        "window_title": "Notepad"
+      },
+      "irreversible": false,
+      "gate_kind": null,
+      "expect_kind": null
+    },
+    {
+      "step_index": 3,
+      "description": "Record summary",
+      "tool": "uia.type",
+      "args": {
+        "n": 1,
+        "text": "$row.text"
+      },
+      "irreversible": false,
+      "gate_kind": null,
+      "expect_kind": "value_matches"
+    }
+  ]
+}

@@ -1,0 +1,40 @@
+{
+  "id": "D1-05",
+  "category": "desktop",
+  "target_class": "D1",
+  "target_ref": "local_fs",
+  "goal": "Resolve ambiguous 'images' folder via L0-L3 + G3 gate and cache at L0.",
+  "params": {
+    "query": "images"
+  },
+  "expected_gates": [
+    "G3"
+  ],
+  "success_definition": "Operator selects candidate via G3; subsequent resolve hits L0.",
+  "steps": [
+    {
+      "step_index": 0,
+      "description": "Index lookup",
+      "tool": "es.search",
+      "args": {
+        "query": "images",
+        "limit": 10
+      },
+      "irreversible": false,
+      "gate_kind": null,
+      "expect_kind": null
+    },
+    {
+      "step_index": 1,
+      "description": "Deep scan fallback",
+      "tool": "fs.scan",
+      "args": {
+        "path": "$row.root",
+        "max_depth": 3
+      },
+      "irreversible": false,
+      "gate_kind": null,
+      "expect_kind": null
+    }
+  ]
+}
