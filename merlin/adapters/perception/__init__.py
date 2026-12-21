@@ -5,9 +5,11 @@ from merlin.adapters.perception.dom import (
     extract_dom_elements,
     observe_web_page,
 )
+from merlin.adapters.perception.uia import UiaDesktopManager
 
 __all__ = [
     "PlaywrightManager",
+    "UiaDesktopManager",
     "extract_dom_elements",
     "observe_web_page",
 ]

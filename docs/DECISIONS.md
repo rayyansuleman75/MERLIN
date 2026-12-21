@@ -19,6 +19,7 @@ Format: *chose X over Y because Z; revisit-if W.*
 - **ADR-013 (2026-12-20) — Offline calibrated token counter (`CMPT-01`):** Chose a zero-network regex-chunk estimator (`ceil(len/6)` alnum, `ceil(len/2)` punct) calibrated within `±10%` of live Groq (`704`) and Gemini (`795`) prompt token counts over `tiktoken` (which downloads remote BPE files over HTTPS, violating `EI-CM-1`/offline CI predictability); revisit-if prompt sizes drift >10% on real `W1`/`W2` captures.
 - **ADR-014 (2026-12-20) — Dual-mode Action DSL parser (`DSL-01..04`):** Chose a parser supporting both structured JSON objects and clean call syntax (`click(4)`, `fs.move("a", "b")`) using Python `ast` safe-eval (rejecting imports/evals) over regex-only parsing, providing typed `Action` objects, `$ref`/`$row.*` interpolation, and standardized `ResultEnvelope` dispatch with zero network or framework dependencies.
 - **ADR-015 (2026-12-20) — V8-evaluated JS DOM walker & `data-merlin-id` tagging (`DOM-01..05`, `CDP-01`):** Chose an in-page evaluated JavaScript walker over Python-side Playwright IPC loops because V8 evaluates Shadow DOM and same-origin iframes natively in <15 ms (meeting NFR-3's <=100 ms target); elements are stamped with `data-merlin-id="n"` so Action DSL verbs execute 100% deterministically without CSS selector drift.
+- **ADR-016 (2026-12-20) — Pattern-first desktop actuation & live cache binding (`UIA-01..02`, `UIAA-01`):** Chose UIA COM pattern execution (`InvokePattern`, `ValuePattern.SetValue`, `TogglePattern`) over synthetic mouse/keyboard events (`SendInput`) because COM patterns execute on background windows without moving the cursor or stealing focus; element wrappers are indexed in `UiaDesktopManager` during observation for sub-millisecond dispatch.
 
 ## Module Completion Certificates (Doc 3 §12)
 
@@ -31,4 +32,6 @@ Format: *chose X over Y because Z; revisit-if W.*
 | `CMPT` | 2026-12-20 | `CT-CMPT` (`tests/contracts/test_ct_cmpt.py`) | `CMPT-01..02` verified (`ff50a4a`) | `M1.2` IN PROGRESS (`CMPT-03` fixtures after `DOM-02`) |
 | `DSL`  | 2026-12-20 | `CT-DSL` (`tests/contracts/test_ct_dsl.py`)   | `DSL-01..04` verified (`0b3b2cb`) | `M1.2` READY (`DSL-05` v1 freeze tag at Phase 1 end)  |
 | `DOM`  | 2026-12-20 | `CT-DOM` (`tests/contracts/test_ct_dom_cdp.py`) | `DOM-01..03,05` verified (`M1.2`) | `M1.2` IN PROGRESS (`DOM-04` virtualized in Ph2)      |
-| `CDP`  | 2026-12-20 | `CT-CDP` (`tests/contracts/test_ct_dom_cdp.py`) | `CDP-01,04` verified (`M1.2`)     | `M1.2` IN PROGRESS (`CDP-02/03` in Ph2)               |
+| `CDP`  | 2026-12-20 | `CT-CDP` (`tests/contracts/test_ct_dom_cdp.py`) | `CDP-01,04` verified (`216e0de`) | `M1.2` IN PROGRESS (`CDP-02/03` in Ph2)               |
+| `UIA`  | 2026-12-20 | `CT-UIA` (`tests/contracts/test_ct_uia.py`)     | `UIA-01..02` verified (`M1.2`)   | `M1.2` IN PROGRESS (`UIA-03/04` in Ph4)               |
+| `UIAA` | 2026-12-20 | `CT-UIAA` (`tests/contracts/test_ct_uia.py`)    | `UIAA-01` verified (`M1.2`)      | `M1.2` IN PROGRESS (`UIAA-02..04` in Ph2)             |
