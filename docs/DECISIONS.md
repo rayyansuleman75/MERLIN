@@ -25,6 +25,8 @@ Format: *chose X over Y because Z; revisit-if W.*
 - **ADR-019 (2026-12-21) — Official Win32 `RegisterHotKey` kill switch (`KRN-04`, `R7`):** Chose Win32 `RegisterHotKey` (`Ctrl+Alt+F12`, `MOD_NOREPEAT`) via stdlib `ctypes` over low-level keyboard hooks (`pynput`/`keyboard`) because global hooks risk antivirus/Defender keylogger flags (`R7`) and add unnecessary dependencies.
 - **ADR-020 (2026-12-21) — Stdlib `graphlib` DAG validator & `PlannerEnvelope` (`PLN-01..03`):** Chose `merlin/adapters/tools/registry.json` (data outside `core/`) + Python stdlib `graphlib.TopologicalSorter` + a single `PlannerEnvelope` schema compatible with `POOL-08`'s `chat_structured()` over adding graph libraries or duplicating JSON-repair logic.
 - **ADR-021 (2026-12-21) — Stdlib `argparse` & ANSI-free CLI renderer (`CLI-01..02`):** Chose Python stdlib `argparse` + plain-text flushed streaming over adding `click`/`rich` to stay lean (`NFR-4`), keep `environment.lock` minimal, and produce clean capturable evidence transcripts for `GM-1`; revisit-if rich terminal interactivity is needed in Phase 2 (`CLI-03..05`).
+- **ADR-022 (2026-12-21) — `PlaybookV1` + SQLite `TrajectoryStore` (`DIST-01/02`, `RPLY-01`):** Chose SQLite `run_trajectories` for `(compact, action, verify)` persistence and a dedicated zero-LLM `ReplayExecutor` decoupled from `ModelRouter` (making accidental LLM calls physically impossible during replay).
+- **ADR-023 (2026-12-21) — Action DSL v1 Frozen (`DSL-05`):** Action DSL v1 (`DSL_VERSION = 1`, `DSL_FROZEN = True`, 15 verbs) is frozen at Phase 1 exit; all future DSL changes must be strictly additive (no altered verb semantics).
 
 ## Module Completion Certificates (Doc 3 §12)
 
@@ -35,7 +37,7 @@ Format: *chose X over Y because Z; revisit-if W.*
 | `BOOT` | 2026-12-20 | `CT-BOOT` (local + `windows-latest` CI) | `docs/evidence/GM0/` | DONE (PR #2, `dc2cb5d`) |
 | `POOL` | 2026-12-20 | `CT-POOL` (`tests/contracts/test_ct_pool.py`) | `POOL-01..08` verified (`735ee7e`) | `M1.1` READY (`POOL-09/10` & `GM-1` demo pending) |
 | `CMPT` | 2026-12-20 | `CT-CMPT` (`tests/contracts/test_ct_cmpt.py`) | `CMPT-01..02` verified (`ff50a4a`) | `M1.2` IN PROGRESS (`CMPT-03` fixtures after `DOM-02`) |
-| `DSL`  | 2026-12-20 | `CT-DSL` (`tests/contracts/test_ct_dsl.py`)   | `DSL-01..04` verified (`0b3b2cb`) | `M1.2` READY (`DSL-05` v1 freeze tag at Phase 1 end)  |
+| `DSL`  | 2026-12-21 | `CT-DSL` (`tests/contracts/test_ct_dsl.py`)   | `DSL-01..05` verified + frozen    | COMPLETE (`DSL_FROZEN = True`)                        |
 | `DOM`  | 2026-12-20 | `CT-DOM` (`tests/contracts/test_ct_dom_cdp.py`) | `DOM-01..03,05` verified (`M1.2`) | `M1.2` IN PROGRESS (`DOM-04` virtualized in Ph2)      |
 | `CDP`  | 2026-12-20 | `CT-CDP` (`tests/contracts/test_ct_dom_cdp.py`) | `CDP-01,04` verified (`216e0de`) | `M1.2` IN PROGRESS (`CDP-02/03` in Ph2)               |
 | `UIA`  | 2026-12-20 | `CT-UIA` (`tests/contracts/test_ct_uia.py`)     | `UIA-01..02` verified (`M1.2`)   | `M1.2` IN PROGRESS (`UIA-03/04` in Ph4)               |
@@ -45,4 +47,6 @@ Format: *chose X over Y because Z; revisit-if W.*
 | `AUD`  | 2026-12-21 | `CT-AUD` (`tests/contracts/test_ct_ver_gate_aud.py`) | `AUD-01,03` verified (`69bf893`) | `M1.6` IN PROGRESS (`AUD-02` screenshot policy) |
 | `KRN`  | 2026-12-21 | `CT-KRN` (`tests/contracts/test_ct_krn.py`)          | `KRN-01,02,04,05` verified (`bd6d8f8`) | `M1.4` IN PROGRESS (`KRN-03` resume in Ph2) |
 | `PLN`  | 2026-12-21 | `CT-PLN` (`tests/contracts/test_ct_pln.py`)          | `PLN-01..03` verified (`0ec0ace`)   | `M1.3` READY (`PLN-04..06` in Ph2)          |
-| `CLI`  | 2026-12-21 | `test_cli_01_02.py`                                  | `CLI-01..02` verified (`M1.4`)      | `M1.4` IN PROGRESS (`CLI-03..05` in Ph2)    |
+| `CLI`  | 2026-12-21 | `test_cli_01_02.py`                                  | `CLI-01..02` verified (`5ff84da`)   | `M1.4` READY (`CLI-03..05` in Ph2)          |
+| `DIST` | 2026-12-21 | `CT-DIST` (`tests/contracts/test_ct_dist_rply.py`)   | `DIST-01,02,05` pilot verified      | `M1.5` READY (`DIST-03/04` hardening Ph3)   |
+| `RPLY` | 2026-12-21 | `CT-RPLY` (`tests/contracts/test_ct_dist_rply.py`)   | `RPLY-01` 0-LLM replay verified     | `M1.5` READY (`RPLY-02..04` hardening Ph3)  |

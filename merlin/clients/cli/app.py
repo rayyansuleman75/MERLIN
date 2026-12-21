@@ -31,6 +31,8 @@ from merlin.core.planning import (
     load_tool_registry,
     plan_task,
 )
+from merlin.core.playbook import PlaybookError, PlaybookStore, PlaybookV1
+from merlin.core.replay import ReplayExecutor, ReplayReport
 from merlin.pool import CallLedger, ModelRouter, load_pool_config
 
 DEFAULT_DB_PATH = Path("merlin_local.db")
@@ -38,6 +40,10 @@ DEFAULT_DB_PATH = Path("merlin_local.db")
 KernelFactory = Callable[
     [AuditStore, GateQueue, CheckpointStore, KillSwitch, CliProgressRenderer],
     KernelLoop,
+]
+ReplayFactory = Callable[
+    [AuditStore, GateQueue, KillSwitch, CliProgressRenderer],
+    ReplayExecutor,
 ]
 
 
@@ -173,7 +179,68 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Execute a validated RunPlan JSON file through the kernel loop.",
     )
+
+    rep_cmd = sub.add_parser("replay", help="Replay a distilled PlaybookV1 with 0 LLM calls.")
+    rep_cmd.add_argument("--playbook", required=True, help="Playbook name or JSON path.")
+    rep_cmd.add_argument(
+        "--param",
+        action="append",
+        default=[],
+        help="Key=value parameter (repeatable).",
+    )
+    rep_cmd.add_argument(
+        "--rows-file",
+        type=Path,
+        default=None,
+        help="Optional .csv or .json batch parameter rows file.",
+    )
+    rep_cmd.add_argument(
+        "--db",
+        type=Path,
+        default=DEFAULT_DB_PATH,
+        help="SQLite database path.",
+    )
     return parser
+
+
+async def submit_replay(
+    playbook: PlaybookV1,
+    *,
+    db_path: Path,
+    renderer: CliProgressRenderer,
+    replay_factory: ReplayFactory,
+    params: dict[str, Any] | None = None,
+    run_id: str | None = None,
+    row_index: int | None = None,
+) -> ReplayReport:
+    """Execute a PlaybookV1 deterministically with 0 LLM calls and live progress output."""
+    audit = AuditStore(db_path)
+    gates = GateQueue(
+        db_path,
+        on_decision=lambda req, dec: audit.record_gate_decision(
+            gate_id=req.gate_id,
+            run_id=req.run_id,
+            step_index=req.step_index,
+            kind=req.kind,
+            outcome=dec.outcome,
+            decided_by=dec.decided_by,
+            channel=dec.channel,
+            decided_ts_utc=dec.decided_ts_utc,
+            evidence_json=req.evidence.model_dump_json(),
+            note=dec.note,
+        ),
+    )
+    kill_switch = KillSwitch()
+    executor = replay_factory(audit, gates, kill_switch, renderer)
+    active_run_id = run_id or f"replay-{uuid.uuid4().hex[:12]}"
+    renderer.render_task_header(f"replay:{playbook.name}", row_index=row_index)
+    report = await executor.replay(run_id=active_run_id, playbook=playbook, params=params)
+    renderer._write(
+        f"REPLAY [{report.status}] playbook={report.playbook_name} | "
+        f"steps={report.steps_completed}/{report.steps_total} | llm_calls={report.llm_calls} | "
+        f"duration={report.duration_ms:.1f} ms | {report.summary}"
+    )
+    return report
 
 
 def main(
@@ -184,11 +251,48 @@ def main(
     router: ModelRouter | None = None,
     registry: ToolRegistry | None = None,
     kernel_factory: KernelFactory | None = None,
+    replay_factory: ReplayFactory | None = None,
 ) -> int:
     """CLI entrypoint returning POSIX exit code (0 OK, 1 error/fail, 2 BLOCKED)."""
     load_dotenv()
     args = _build_parser().parse_args(argv)
     renderer = CliProgressRenderer(stream=stream)
+
+    if args.command == "replay":
+        try:
+            replay_params = parse_param_pairs(args.param)
+            replay_rows: list[dict[str, Any]] | None = (
+                load_rows_file(args.rows_file) if args.rows_file is not None else None
+            )
+            pb_store = PlaybookStore()
+            playbook = pb_store.load(args.playbook)
+        except (CliInputError, PlaybookError) as exc:
+            renderer._write(f"INPUT ERROR: {exc}")
+            return 1
+        if replay_factory is None:
+            renderer._write("No runtime replay factory wired; supply replay_factory in driver.")
+            return 1
+        replay_contexts = (
+            [merge_row_context(replay_params, r) for r in replay_rows]
+            if replay_rows
+            else [replay_params]
+        )
+        replay_ok = True
+        for replay_idx, ctx in enumerate(replay_contexts, start=1):
+            replay_tag = replay_idx if replay_rows is not None else None
+            rep = asyncio.run(
+                submit_replay(
+                    playbook,
+                    db_path=args.db,
+                    renderer=renderer,
+                    replay_factory=replay_factory,
+                    params=ctx,
+                    row_index=replay_tag,
+                )
+            )
+            if rep.status != "COMPLETED":
+                replay_ok = False
+        return 0 if replay_ok else 1
 
     if args.command != "run":
         return 1

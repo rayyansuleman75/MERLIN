@@ -245,7 +245,7 @@ PerceiveFn = Callable[[], Awaitable[CompactPageState]]
 DecideFn = Callable[[PlanStep, RenderedCompactState], Awaitable[Action]]
 ActFn = Callable[[Action, int], Awaitable[ResultEnvelope]]
 ProbeFn = Callable[[], Awaitable[ObservationContext]]
-TrajectoryHook = Callable[[TrajectoryEntry], None]
+TrajectoryHook = Callable[[TrajectoryEntry], Any]
 EventHook = Callable[[str, dict[str, Any]], None]
 
 

@@ -1,0 +1,18 @@
+[+  0.07s] TASK: Fill web form field then write verified value to Windows Notepad
+[+  0.77s] STEP 0: VERIFIED
+[+  0.87s] STEP 1: VERIFIED
+[+  2.22s] STEP 2: VERIFIED
+[+  2.24s] FINISHED: status=COMPLETED
+[+  2.25s] REPORT [COMPLETED] run_id=gm1-run-1 | steps=3/3 failed=0 | last_verified=2 | duration=2157.6 ms | Completed 3/3 verified steps.
+[+  2.61s] GATE_WAIT [G1] id=gm1-run-2-s0-G1 — awaiting operator decision
+[+  2.85s] STEP 0: VERIFIED
+[+  2.88s] FINISHED: status=COMPLETED
+[+  2.88s] REPORT [COMPLETED] run_id=gm1-run-2 | steps=1/1 failed=0 | last_verified=0 | duration=446.6 ms | Completed 1/1 verified steps.
+[+  2.88s] DISTILLED: gm1_pilot_web_desktop (schema=1, dsl=1, steps=4, gates=1) -> gm1_pilot_web_desktop.json
+[+  3.48s] STEP 0: VERIFIED
+[+  3.53s] STEP 1: VERIFIED
+[+  4.83s] STEP 2: VERIFIED
+[+  4.84s] GATE_WAIT [G1] id=gm1-replay-1-pb4-G1 — awaiting operator decision
+[+  5.07s] STEP 3: VERIFIED
+[+  5.07s] FINISHED: status=COMPLETED
+[+  5.08s] REPLAY [COMPLETED] llm_calls=0 ledger_delta=0 | INV1_ungated=0 | INV6_valid=True

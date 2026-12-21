@@ -5,6 +5,7 @@ from __future__ import annotations
 import pytest
 
 from merlin.core.dsl import (
+    DSL_FROZEN,
     DSL_VERSION,
     V1_VERB_NAMES,
     Action,
@@ -99,6 +100,7 @@ def test_ct_dsl_param_interpolation_and_missing_param_error() -> None:
 def test_ct_dsl_version_stamp_and_frozen_verbs() -> None:
     """CT-DSL #4: Version stamp is present (v1) and verb vocabulary is fixed."""
     assert DSL_VERSION == 1
+    assert DSL_FROZEN is True
     assert len(V1_VERB_NAMES) == 15
     assert "click" in V1_VERB_NAMES
     assert "type" in V1_VERB_NAMES
