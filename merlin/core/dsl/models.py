@@ -7,6 +7,7 @@ from typing import Annotated, Any, Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 DSL_VERSION: Literal[1] = 1
+DSL_FROZEN: Literal[True] = True
 
 ScrollDirection = Literal["up", "down", "left", "right"]
 GateKind = Literal["G1", "G2", "G3", "G4", "G5"]

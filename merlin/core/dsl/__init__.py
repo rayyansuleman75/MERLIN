@@ -8,6 +8,7 @@ from merlin.core.dsl.interpolate import (
     interpolate_value,
 )
 from merlin.core.dsl.models import (
+    DSL_FROZEN,
     DSL_VERSION,
     V1_VERB_NAMES,
     Action,
@@ -41,6 +42,7 @@ from merlin.core.dsl.parser import (
 )
 
 __all__ = [
+    "DSL_FROZEN",
     "DSL_VERSION",
     "V1_VERB_NAMES",
     "Action",
