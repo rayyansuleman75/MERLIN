@@ -16,6 +16,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
 
       - name: Verify secrets and playbooks are not tracked
         shell: pwsh
@@ -53,3 +55,6 @@ jobs:
 
       - name: Smoke test (CI mode)
         run: python scripts/smoke_test.py --ci
+
+      - name: Kernel revision counter (NFR-7)
+        run: python scripts/kernel_changelog.py
