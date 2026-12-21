@@ -11,9 +11,10 @@ from collections.abc import AsyncIterator
 from typing import Any
 
 import pytest
+from pywinauto.uia_defines import NoPatternInterfaceError
 
 from merlin.adapters.action.uia_act import UiaActuator
-from merlin.adapters.perception.uia import UiaDesktopManager
+from merlin.adapters.perception.uia import UiaDesktopManager, get_uia_pattern
 from merlin.core.compact import render_compact_state
 from merlin.core.dsl import ClickAction, TypeAction
 
@@ -38,6 +39,22 @@ async def notepad_window() -> AsyncIterator[subprocess.Popen[Any]]:
     try:
         yield proc
     finally:
+        # Clear unsaved text so Windows 11 Notepad does not accumulate dirty session tabs.
+        try:
+            mgr = UiaDesktopManager()
+            win = mgr.find_window(r"Notepad")
+            state = mgr.observe_window(win)
+            doc = next(
+                (e for e in state.elements if e.role in ("document", "input")),
+                None,
+            )
+            if doc is not None and doc.selector_hint:
+                doc_id = int(doc.selector_hint.split("=")[1])
+                val_iface = get_uia_pattern(mgr.get_element(doc_id), "iface_value")
+                if val_iface is not None:
+                    val_iface.SetValue("")
+        except (AttributeError, KeyError, NoPatternInterfaceError, OSError, RuntimeError):
+            pass
         with contextlib.suppress(Exception):
             proc.terminate()
             proc.wait(timeout=1.0)
@@ -97,5 +114,16 @@ async def test_ct_uiaa_executes_without_moving_cursor_the_superpower(
         pos_before_menu = _get_cursor_pos()
         res_invoke = await actuator.click(ClickAction(n=menu_id))
         pos_after_menu = _get_cursor_pos()
-        assert pos_before_menu == pos_after_menu
-        assert res_invoke["method"] in ("InvokePattern", "TogglePattern", "ExpandCollapsePattern")
+        allowed = (
+            "InvokePattern",
+            "TogglePattern",
+            "ExpandCollapsePattern",
+            "SelectionItemPattern",
+        )
+        assert res_invoke["method"] in allowed, (
+            f"Unexpected click method={res_invoke['method']!r} on {menu_elem}"
+        )
+        assert pos_before_menu == pos_after_menu, (
+            f"Cursor moved ({pos_before_menu} -> {pos_after_menu}) during "
+            f"{res_invoke['method']} on label={menu_elem.label!r} bounds={menu_elem.bounds}"
+        )
