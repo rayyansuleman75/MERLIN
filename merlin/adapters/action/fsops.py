@@ -346,7 +346,7 @@ def transfer_path(
         for item in staged:
             item.src.unlink()
         if src.is_dir():
-            for root_str, dirs, files in os.walk(src, topdown=False):
+            for root_str, _dirs, _files in os.walk(src, topdown=False):
                 root_path = Path(root_str)
                 if not any(root_path.iterdir()):
                     root_path.rmdir()
