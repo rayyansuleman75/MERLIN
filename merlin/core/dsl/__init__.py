@@ -8,6 +8,8 @@ from merlin.core.dsl.interpolate import (
     interpolate_value,
 )
 from merlin.core.dsl.models import (
+    ADDITIVE_VERB_NAMES,
+    ALL_VERB_NAMES,
     DSL_FROZEN,
     DSL_VERSION,
     V1_VERB_NAMES,
@@ -29,6 +31,7 @@ from merlin.core.dsl.models import (
     ScreenshotAction,
     ScrollAction,
     ScrollDirection,
+    ScrollIntoViewAction,
     SelectAction,
     TypeAction,
     WaitUntilAction,
@@ -42,6 +45,8 @@ from merlin.core.dsl.parser import (
 )
 
 __all__ = [
+    "ADDITIVE_VERB_NAMES",
+    "ALL_VERB_NAMES",
     "DSL_FROZEN",
     "DSL_VERSION",
     "V1_VERB_NAMES",
@@ -71,6 +76,7 @@ __all__ = [
     "ScreenshotAction",
     "ScrollAction",
     "ScrollDirection",
+    "ScrollIntoViewAction",
     "SelectAction",
     "TypeAction",
     "UnknownVerbError",

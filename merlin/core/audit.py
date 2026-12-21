@@ -4,15 +4,127 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sqlite3
+import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
 GENESIS_HASH = "0" * 64
+DEFAULT_ARTIFACTS_DIR = Path("artifacts") / "audit"
+ArtifactKind = Literal["gate", "tier3", "manual"]
+
+
+def _sanitize_segment(value: str, fallback: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", value).strip("._-")
+    return cleaned[:64] if cleaned else fallback
+
+
+class ArtifactStore:
+    """Run-scoped screenshot/artifact store with configurable retention (AUD-02, DAT-4).
+
+    Defaults retain all artifacts indefinitely (retention_days=None, max_total_bytes=None)
+    to satisfy Doc 4 DAT-4. Pruning runs only when explicitly configured and invoked.
+    """
+
+    def __init__(
+        self,
+        base_dir: Path = DEFAULT_ARTIFACTS_DIR,
+        *,
+        retention_days: int | None = None,
+        max_total_bytes: int | None = None,
+    ) -> None:
+        if retention_days is not None and retention_days < 0:
+            raise ValueError("retention_days must be >= 0 or None")
+        if max_total_bytes is not None and max_total_bytes < 0:
+            raise ValueError("max_total_bytes must be >= 0 or None")
+        self._base_dir = base_dir
+        self._retention_days = retention_days
+        self._max_total_bytes = max_total_bytes
+
+    @property
+    def base_dir(self) -> Path:
+        return self._base_dir
+
+    def allocate_screenshot_path(
+        self,
+        *,
+        run_id: str,
+        label: str = "capture",
+        kind: ArtifactKind = "manual",
+    ) -> Path:
+        """Return a unique, traversal-safe run-scoped PNG path."""
+        safe_run = _sanitize_segment(run_id, "run")
+        safe_label = _sanitize_segment(label, "capture")
+        stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+        unique = uuid.uuid4().hex[:8]
+        run_dir = self._base_dir / safe_run
+        run_dir.mkdir(parents=True, exist_ok=True)
+        return run_dir / f"{stamp}_{unique}_{kind}_{safe_label}.png"
+
+    def list_run_artifacts(self, run_id: str) -> list[Path]:
+        """List stored artifact files for a specific run sorted by name."""
+        run_dir = self._base_dir / _sanitize_segment(run_id, "run")
+        if not run_dir.is_dir():
+            return []
+        return sorted(p for p in run_dir.iterdir() if p.is_file())
+
+    def total_bytes(self) -> int:
+        """Return total size in bytes across all stored artifacts."""
+        if not self._base_dir.exists():
+            return 0
+        return sum(p.stat().st_size for p in self._base_dir.rglob("*") if p.is_file())
+
+    def enforce_retention(self, *, now_utc: datetime | None = None) -> list[Path]:
+        """Prune artifacts outside configured retention_days / max_total_bytes policy."""
+        if self._retention_days is None and self._max_total_bytes is None:
+            return []
+        if not self._base_dir.exists():
+            return []
+
+        now_ts = (now_utc if now_utc is not None else datetime.now(UTC)).timestamp()
+        files: list[tuple[float, int, Path]] = []
+        for path in self._base_dir.rglob("*"):
+            if path.is_file():
+                st = path.stat()
+                files.append((st.st_mtime, st.st_size, path))
+        files.sort(key=lambda item: (item[0], str(item[2])))
+
+        removed: list[Path] = []
+        remaining: list[tuple[float, int, Path]] = []
+
+        if self._retention_days is not None:
+            cutoff_ts = now_ts - (self._retention_days * 86400.0)
+            for mtime, size, path in files:
+                if mtime < cutoff_ts:
+                    path.unlink(missing_ok=True)
+                    removed.append(path)
+                else:
+                    remaining.append((mtime, size, path))
+        else:
+            remaining = files
+
+        if self._max_total_bytes is not None:
+            total = sum(size for _, size, _ in remaining)
+            idx = 0
+            while total > self._max_total_bytes and idx < len(remaining):
+                _, size, path = remaining[idx]
+                path.unlink(missing_ok=True)
+                removed.append(path)
+                total -= size
+                idx += 1
+
+        # Remove empty run subdirectories; keep base_dir itself intact.
+        for subdir in sorted(self._base_dir.iterdir(), reverse=True):
+            if subdir.is_dir() and not any(subdir.iterdir()):
+                subdir.rmdir()
+
+        return removed
 
 _AUDIT_SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS audit_runs (

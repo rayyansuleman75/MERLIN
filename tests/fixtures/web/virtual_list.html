@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Virtualized List Fixture</title>
+    <style>
+      #list-container {
+        height: 300px;
+        width: 360px;
+        overflow-y: auto;
+        border: 1px solid #333;
+        position: relative;
+      }
+      #list-spacer {
+        height: 20000px;
+        position: relative;
+      }
+      .row-btn {
+        position: absolute;
+        left: 0;
+        width: 320px;
+        height: 36px;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="list-container">
+      <div id="list-spacer"></div>
+    </div>
+    <script>
+      const TOTAL = 500;
+      const ROW_H = 40;
+      const VIEW_H = 300;
+      const container = document.getElementById("list-container");
+      const spacer = document.getElementById("list-spacer");
+
+      function render() {
+        const start = Math.max(0, Math.floor(container.scrollTop / ROW_H) - 1);
+        const end = Math.min(TOTAL - 1, Math.ceil((container.scrollTop + VIEW_H) / ROW_H) + 1);
+        spacer.innerHTML = "";
+        for (let i = start; i <= end; i++) {
+          const btn = document.createElement("button");
+          btn.className = "row-btn";
+          btn.id = `row-${i}`;
+          btn.style.top = `${i * ROW_H}px`;
+          btn.textContent = `Row ${i}`;
+          spacer.appendChild(btn);
+        }
+      }
+
+      container.addEventListener("scroll", render);
+      render();
+    </script>
+  </body>
+</html>
