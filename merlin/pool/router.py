@@ -94,6 +94,10 @@ class ModelRouter:
         self._buckets = buckets or BucketRegistry.from_config(config, clock=clock)
         self._cooldown_until: dict[str, float] = {}
 
+    @property
+    def ledger(self) -> CallLedger:
+        return self._ledger
+
     def _is_healthy(self, provider_id: str) -> bool:
         until = self._cooldown_until.get(provider_id)
         if until is None:

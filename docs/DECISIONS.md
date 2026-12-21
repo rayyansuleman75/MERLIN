@@ -24,6 +24,7 @@ Format: *chose X over Y because Z; revisit-if W.*
 - **ADR-018 (2026-12-21) — Append-only hash-chained audit log (`AUD-01/03`, `INV-6`):** Chose SQLite `BEGIN IMMEDIATE` SHA-256 `prev_hash`→`entry_hash` chaining plus `BEFORE UPDATE`/`DELETE` abort triggers and an `irreversible`/`gate_id` schema supporting Doc 5's exact `INV-1` SQL query; revisit-if multi-process concurrent writes outgrow SQLite WAL.
 - **ADR-019 (2026-12-21) — Official Win32 `RegisterHotKey` kill switch (`KRN-04`, `R7`):** Chose Win32 `RegisterHotKey` (`Ctrl+Alt+F12`, `MOD_NOREPEAT`) via stdlib `ctypes` over low-level keyboard hooks (`pynput`/`keyboard`) because global hooks risk antivirus/Defender keylogger flags (`R7`) and add unnecessary dependencies.
 - **ADR-020 (2026-12-21) — Stdlib `graphlib` DAG validator & `PlannerEnvelope` (`PLN-01..03`):** Chose `merlin/adapters/tools/registry.json` (data outside `core/`) + Python stdlib `graphlib.TopologicalSorter` + a single `PlannerEnvelope` schema compatible with `POOL-08`'s `chat_structured()` over adding graph libraries or duplicating JSON-repair logic.
+- **ADR-021 (2026-12-21) — Stdlib `argparse` & ANSI-free CLI renderer (`CLI-01..02`):** Chose Python stdlib `argparse` + plain-text flushed streaming over adding `click`/`rich` to stay lean (`NFR-4`), keep `environment.lock` minimal, and produce clean capturable evidence transcripts for `GM-1`; revisit-if rich terminal interactivity is needed in Phase 2 (`CLI-03..05`).
 
 ## Module Completion Certificates (Doc 3 §12)
 
@@ -43,4 +44,5 @@ Format: *chose X over Y because Z; revisit-if W.*
 | `GATE` | 2026-12-21 | `CT-GATE` (`tests/contracts/test_ct_ver_gate_aud.py`) | `GATE-01` verified (`INV-4`)  | `M2.2` IN PROGRESS (`GATE-02..07` next)           |
 | `AUD`  | 2026-12-21 | `CT-AUD` (`tests/contracts/test_ct_ver_gate_aud.py`) | `AUD-01,03` verified (`69bf893`) | `M1.6` IN PROGRESS (`AUD-02` screenshot policy) |
 | `KRN`  | 2026-12-21 | `CT-KRN` (`tests/contracts/test_ct_krn.py`)          | `KRN-01,02,04,05` verified (`bd6d8f8`) | `M1.4` IN PROGRESS (`KRN-03` resume in Ph2) |
-| `PLN`  | 2026-12-21 | `CT-PLN` (`tests/contracts/test_ct_pln.py`)          | `PLN-01..03` verified (`M1.3`)      | `M1.3` READY (`PLN-04..06` in Ph2)          |
+| `PLN`  | 2026-12-21 | `CT-PLN` (`tests/contracts/test_ct_pln.py`)          | `PLN-01..03` verified (`0ec0ace`)   | `M1.3` READY (`PLN-04..06` in Ph2)          |
+| `CLI`  | 2026-12-21 | `test_cli_01_02.py`                                  | `CLI-01..02` verified (`M1.4`)      | `M1.4` IN PROGRESS (`CLI-03..05` in Ph2)    |
