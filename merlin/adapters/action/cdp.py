@@ -7,7 +7,7 @@ from typing import Any
 
 from playwright.async_api import Page
 
-from merlin.adapters.perception.dom import PlaywrightManager
+from merlin.adapters.perception.dom import PlaywrightManager, extract_dom_elements
 from merlin.core.dsl import (
     ActionDispatcher,
     ClickAction,
@@ -31,6 +31,40 @@ class WebActuator:
     async def _get_page(self) -> Page:
         return await self.manager.page()
 
+    async def _ensure_stamped(self, page: Page) -> None:
+        """Ensure interactive elements have data-merlin-id stamps before acting.
+
+        Checks main DOM, open Shadow DOM, and same-origin iframes so pages whose
+        controls live inside frames/shadow roots are not re-walked and re-numbered.
+        """
+        has_stamps = await page.evaluate(
+            """
+            () => {
+              function hasStamp(root) {
+                if (!root) return false;
+                if (root.querySelector && root.querySelector('[data-merlin-id]')) return true;
+                const nodes = root.querySelectorAll ? root.querySelectorAll('*') : [];
+                for (const el of nodes) {
+                  if (el.shadowRoot && hasStamp(el.shadowRoot)) return true;
+                  if (el.tagName === 'IFRAME') {
+                    try {
+                      const win = el.contentWindow;
+                      const doc = el.contentDocument || (win && win.document);
+                      if (doc && hasStamp(doc)) return true;
+                    } catch (e) {
+                      // Cross-origin iframe blocked by browser security boundary
+                    }
+                  }
+                }
+                return false;
+              }
+              return hasStamp(document);
+            }
+            """
+        )
+        if not has_stamps:
+            await extract_dom_elements(page)
+
     async def navigate(self, action: NavigateAction) -> dict[str, Any]:
         page = await self._get_page()
         resp = await page.goto(action.url, wait_until="domcontentloaded")
@@ -40,12 +74,14 @@ class WebActuator:
 
     async def click(self, action: ClickAction) -> dict[str, Any]:
         page = await self._get_page()
+        await self._ensure_stamped(page)
         locator = page.locator(f'[data-merlin-id="{action.n}"]')
         await locator.click()
         return {"clicked_n": action.n}
 
     async def type(self, action: TypeAction) -> dict[str, Any]:
         page = await self._get_page()
+        await self._ensure_stamped(page)
         locator = page.locator(f'[data-merlin-id="{action.n}"]')
         if action.clear:
             await locator.fill("")
@@ -56,6 +92,7 @@ class WebActuator:
 
     async def select(self, action: SelectAction) -> dict[str, Any]:
         page = await self._get_page()
+        await self._ensure_stamped(page)
         locator = page.locator(f'[data-merlin-id="{action.n}"]')
         # Try label match first, fall back to value
         try:
@@ -66,6 +103,7 @@ class WebActuator:
 
     async def read(self, action: ReadAction) -> dict[str, Any]:
         page = await self._get_page()
+        await self._ensure_stamped(page)
         locator = page.locator(f'[data-merlin-id="{action.n}"]')
         tag = await locator.evaluate("el => el.tagName.toUpperCase()")
         if tag in ("INPUT", "TEXTAREA", "SELECT"):

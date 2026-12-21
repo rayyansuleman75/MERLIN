@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import time
 from pathlib import Path
 from typing import Literal
+from urllib.parse import urlparse
 
 from merlin.adapters.action.cdp import WebActuator, register_web_executors
 from merlin.adapters.action.uia_act import UiaActuator, register_desktop_executors
@@ -23,11 +26,88 @@ from merlin.core.dsl import (
     ResultEnvelope,
     parse_action,
 )
-from merlin.core.loop import PlanStep
-from merlin.core.verify import ObservationContext, ObservedElement
+from merlin.core.loop import PlanStep, RunPlan
+from merlin.core.planning import DagPlan, ToolRegistry, topological_order
+from merlin.core.verify import ObservationContext, ObservedElement, UrlContainsSpec
 from merlin.pool import ChatMessage, ChatRequest, ModelRouter, chat_json
 
 ActiveBody = Literal["web", "desktop"]
+
+LIVE_TOOL_NAMES: frozenset[str] = frozenset(
+    {
+        "browser.navigate",
+        "browser.click",
+        "browser.type",
+        "browser.submit",
+        "uia.focus",
+        "uia.click",
+        "uia.type",
+    }
+)
+
+
+class UnsupportedLiveToolError(Exception):
+    """Raised when a DagPlan includes a tool not yet implemented for --live execution."""
+
+
+def dag_to_run_plan(dag: DagPlan, registry: ToolRegistry) -> RunPlan:
+    """Translate a validated DagPlan into an executable RunPlan for live dynamic runs."""
+    ordered = topological_order(dag, registry)
+    steps: list[PlanStep] = []
+
+    for idx, node in enumerate(ordered):
+        if node.tool not in LIVE_TOOL_NAMES:
+            raise UnsupportedLiveToolError(
+                f"No live executor registered for tool {node.tool!r}; use --dry-plan."
+            )
+        spec = registry.get(node.tool)
+
+        if node.tool == "browser.navigate":
+            url = str(node.args["url"])
+            parsed_url = urlparse(url)
+            target_sub = (
+                f"{parsed_url.netloc}{parsed_url.path.rstrip('/')}"
+                if parsed_url.netloc
+                else ""
+            )
+            expect = UrlContainsSpec(substring=target_sub) if target_sub else None
+            steps.append(
+                PlanStep(
+                    step_index=idx,
+                    description=node.description or f"Navigate to {url}",
+                    action=NavigateAction(url=url),
+                    expect=expect,
+                    irreversible=spec.irreversible,
+                    gate_kind=spec.default_gate,
+                )
+            )
+        elif node.tool == "uia.focus":
+            title = str(node.args["window_title"])
+            steps.append(
+                PlanStep(
+                    step_index=idx,
+                    description=node.description or f"Focus or launch {title}",
+                    action=LaunchAction(app=title),
+                    irreversible=spec.irreversible,
+                    gate_kind=spec.default_gate,
+                )
+            )
+        else:
+            # Strip planner's blind 'n' guess so it does not bias live UI element selection
+            clean_args = {k: v for k, v in node.args.items() if k != "n"}
+            args_json = json.dumps(clean_args, sort_keys=True)
+            desc = node.description or f"Execute {node.tool}"
+            steps.append(
+                PlanStep(
+                    step_index=idx,
+                    description=f"[{node.tool}] {desc} | args={args_json}",
+                    action=None,  # Resolved dynamically against live CompactState via decide()
+                    irreversible=spec.irreversible,
+                    gate_kind=spec.default_gate,
+                )
+            )
+
+    return RunPlan(plan_id=f"live-{len(steps)}", task_text=dag.task, steps=tuple(steps))
 
 
 class MultiBodyRuntime:
@@ -72,11 +152,20 @@ class MultiBodyRuntime:
                 "and no ModelRouter was provided."
             )
         prompt = (
-            "Choose the single best Action DSL v1 JSON object for this step.\n"
+            "You are choosing the single best Action DSL v1 JSON object for this step.\n"
             f"Step goal: {step.description}\n\n"
-            f"Current UI:\n{rendered.text}\n\n"
-            'Return ONLY a JSON object such as {"verb": "click", "n": 1} or '
-            '{"verb": "type", "n": 2, "text": "..."}.'
+            f"Current UI elements:\n{rendered.text}\n\n"
+            "Selection Rules:\n"
+            "1. Match the element [n] strictly by its role and label to the target field.\n"
+            "2. For typing ('type'), select an editable element (e.g., role 'input', "
+            "'document', or 'combobox')\n"
+            "   matching the target field label. NEVER type into a 'link' or 'button'.\n"
+            "3. For clicking ('click'), select an interactive element (e.g., role 'button', "
+            "'link', 'checkbox', 'radio', or 'menuitem')\n"
+            "   matching the target action.\n"
+            "Return ONLY a JSON object, for example:\n"
+            '  {"verb": "type", "n": 3, "text": "..."}\n'
+            '  {"verb": "click", "n": 4}\n'
         )
         req = ChatRequest(
             messages=(
@@ -100,9 +189,25 @@ class MultiBodyRuntime:
 
         if isinstance(action, LaunchAction):
             self._active_body = "desktop"
+            stem = Path(action.app).stem
+            t0 = time.perf_counter()
+            existing_win = None
+            try:
+                existing_win = self._uia.find_window(stem)
+            except RuntimeError:
+                existing_win = None
+            if existing_win is not None:
+                self._uia.observe_window(existing_win)
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                return ResultEnvelope(
+                    action_id=act_id,
+                    verb="launch",
+                    success=True,
+                    output={"app": action.app, "attached_existing": True},
+                    latency_ms=elapsed_ms,
+                )
             res = await self._desktop_dispatcher.execute(action, action_id=act_id)
             if res.success:
-                stem = Path(action.app).stem
                 for _ in range(15):
                     try:
                         win = self._uia.find_window(stem)

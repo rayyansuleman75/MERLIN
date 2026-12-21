@@ -181,6 +181,19 @@ class RunRecord(BaseModel):
     llm_calls: tuple[AuditLlmCallRow, ...] = ()
 
 
+class RunSummary(BaseModel):
+    """Compact summary row for listing recent runs (CLI-05 / DASH-01)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    run_id: str
+    task_text: str
+    status: str
+    started_ts_utc: str
+    finished_ts_utc: str | None
+    cost_usd: float = Field(ge=0.0, le=0.0)
+
+
 class IntegrityReport(BaseModel):
     """Result of verifying SHA-256 hash chaining on audit_steps (INV-6)."""
 
@@ -539,6 +552,30 @@ class AuditStore:
             broken_seq=None,
             reason="ok",
         )
+
+    def list_runs(self, *, limit: int = 20) -> list[RunSummary]:
+        """Return most recent recorded runs ordered newest-first."""
+        with self._session() as conn:
+            rows = conn.execute(
+                """
+                SELECT run_id, task_text, status, started_ts_utc, finished_ts_utc, cost_usd
+                FROM audit_runs
+                ORDER BY started_ts_utc DESC, rowid DESC
+                LIMIT ?
+                """,
+                (max(1, limit),),
+            ).fetchall()
+        return [
+            RunSummary(
+                run_id=str(r[0]),
+                task_text=str(r[1]),
+                status=str(r[2]),
+                started_ts_utc=str(r[3]),
+                finished_ts_utc=str(r[4]) if r[4] is not None else None,
+                cost_usd=float(r[5]),
+            )
+            for r in rows
+        ]
 
     def count_ungated_irreversible(self) -> int:
         """Golden Invariant INV-1 audit query (must always equal 0)."""

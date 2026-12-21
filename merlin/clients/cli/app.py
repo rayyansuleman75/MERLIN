@@ -13,6 +13,7 @@ from typing import Any, TextIO
 from dotenv import load_dotenv
 from pydantic import ValidationError
 
+from merlin.clients.cli.gates_prompt import run_gate_prompt_loop
 from merlin.clients.cli.params import (
     CliInputError,
     load_rows_file,
@@ -20,7 +21,10 @@ from merlin.clients.cli.params import (
     parse_param_pairs,
 )
 from merlin.clients.cli.renderer import CliProgressRenderer
+from merlin.clients.cli.reports import format_pool_stats, format_run_report
+from merlin.core import PlaybookStore, PlaybookV1, TrajectoryStore, distill_trajectory
 from merlin.core.audit import AuditStore
+from merlin.core.dsl import TypeAction, parse_action
 from merlin.core.gates import GateQueue
 from merlin.core.kill_switch import KillSwitch
 from merlin.core.loop import CheckpointStore, KernelLoop, RunPlan, RunReport
@@ -31,9 +35,10 @@ from merlin.core.planning import (
     load_tool_registry,
     plan_task,
 )
-from merlin.core.playbook import PlaybookError, PlaybookStore, PlaybookV1
+from merlin.core.playbook import PlaybookError
 from merlin.core.replay import ReplayExecutor, ReplayReport
 from merlin.pool import CallLedger, ModelRouter, load_pool_config
+from merlin.runtime import MultiBodyRuntime, UnsupportedLiveToolError, dag_to_run_plan
 
 DEFAULT_DB_PATH = Path("merlin_local.db")
 
@@ -141,6 +146,118 @@ async def submit_plan_to_kernel(
     return report
 
 
+async def run_live_task(
+    task_text: str,
+    *,
+    db_path: Path,
+    renderer: CliProgressRenderer,
+    headed: bool = False,
+    router: ModelRouter | None = None,
+    registry: ToolRegistry | None = None,
+    input_fn: Callable[[str], str] = input,
+    stream: TextIO | None = None,
+    kernel_factory: KernelFactory | None = None,
+) -> int:
+    """Plan natural-language task -> execute across Web/Desktop -> terminal HITL -> distill."""
+    active_router = (
+        router
+        if router is not None
+        else ModelRouter(load_pool_config(), CallLedger(db_path))
+    )
+    active_registry = registry if registry is not None else load_tool_registry()
+    req_id = f"live-{uuid.uuid4().hex[:10]}"
+
+    renderer.render_task_header(task_text)
+    planned = await plan_task(active_router, active_registry, task_text, request_id=req_id)
+    renderer.render_plan(planned)
+    if isinstance(planned, BlockedPlan):
+        return 2
+
+    try:
+        run_plan = dag_to_run_plan(planned, active_registry)
+    except UnsupportedLiveToolError as exc:
+        renderer._write(f"UNSUPPORTED LIVE TOOL: {exc}")
+        return 1
+
+    audit = AuditStore(db_path)
+    gates = GateQueue(
+        db_path,
+        on_decision=lambda req, dec: audit.record_gate_decision(
+            gate_id=req.gate_id,
+            run_id=req.run_id,
+            step_index=req.step_index,
+            kind=req.kind,
+            outcome=dec.outcome,
+            decided_by=dec.decided_by,
+            channel=dec.channel,
+            decided_ts_utc=dec.decided_ts_utc,
+            evidence_json=req.evidence.model_dump_json(),
+            note=dec.note,
+        ),
+    )
+    checkpoints = CheckpointStore(db_path)
+    kill_switch = KillSwitch()
+    traj_store = TrajectoryStore(db_path)
+    runtime: MultiBodyRuntime | None = None
+
+    if kernel_factory is not None:
+        loop = kernel_factory(audit, gates, checkpoints, kill_switch, renderer)
+    else:
+        runtime = MultiBodyRuntime(headless=not headed, router=active_router)
+        loop = KernelLoop(
+            audit_store=audit,
+            gate_queue=gates,
+            checkpoint_store=checkpoints,
+            kill_switch=kill_switch,
+            perceive=runtime.perceive,
+            decide=runtime.decide,
+            act=runtime.act,
+            probe=runtime.probe,
+            on_trajectory=traj_store.record,
+            on_event=renderer.handle_event,
+        )
+
+    stop_gate = asyncio.Event()
+    gate_task = asyncio.create_task(
+        run_gate_prompt_loop(
+            gates,
+            stop_event=stop_gate,
+            stream=stream,
+            input_fn=input_fn,
+        )
+    )
+    run_id = f"run-{uuid.uuid4().hex[:12]}"
+    try:
+        report = await loop.execute_plan(run_id=run_id, plan=run_plan)
+    finally:
+        stop_gate.set()
+        await gate_task
+        if runtime is not None:
+            await runtime.close()
+
+    renderer.render_report(report)
+    if report.status == "COMPLETED":
+        entries = traj_store.load_run(run_id)
+        if entries:
+            has_unparam_literal = any(
+                isinstance(act := parse_action(e.action_json), TypeAction)
+                and bool(act.text)
+                and not act.text.startswith("$")
+                for e in entries
+            )
+            if has_unparam_literal:
+                renderer._write(
+                    "SKIPPED PLAYBOOK SAVE (INV-2): unparameterized literal text "
+                    "detected in trajectory."
+                )
+            else:
+                pb_name = f"live_{run_id}"
+                pb = distill_trajectory(run_id=run_id, name=pb_name, entries=entries)
+                pb_path = PlaybookStore().save(pb)
+                renderer._write(f"DISTILLED PLAYBOOK: {pb_path}")
+    return 0 if report.status == "COMPLETED" else 1
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="merlin",
@@ -174,6 +291,16 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Generate and validate a JSON DAG plan without executing any tool.",
     )
     run_cmd.add_argument(
+        "--live",
+        action="store_true",
+        help="Plan and execute live across Web/Desktop bodies with terminal gate prompts.",
+    )
+    run_cmd.add_argument(
+        "--headed",
+        action="store_true",
+        help="Launch visible Chromium browser during --live / replay runs.",
+    )
+    run_cmd.add_argument(
         "--plan-file",
         type=Path,
         default=None,
@@ -195,11 +322,29 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Optional .csv or .json batch parameter rows file.",
     )
     rep_cmd.add_argument(
+        "--headed",
+        action="store_true",
+        help="Launch visible Chromium browser during replay.",
+    )
+    rep_cmd.add_argument(
         "--db",
         type=Path,
         default=DEFAULT_DB_PATH,
         help="SQLite database path.",
     )
+
+    stats_cmd = sub.add_parser(
+        "pool-stats",
+        help="Display per-provider ledger calls, tokens, remaining RPD est., and $0.00 total.",
+    )
+    stats_cmd.add_argument("--db", type=Path, default=DEFAULT_DB_PATH, help="SQLite ledger DB.")
+
+    report_cmd = sub.add_parser(
+        "run-report",
+        help="Display complete audit report for a run (latest run if --run-id omitted).",
+    )
+    report_cmd.add_argument("--run-id", default=None, help="Run ID to inspect.")
+    report_cmd.add_argument("--db", type=Path, default=DEFAULT_DB_PATH, help="SQLite audit DB.")
     return parser
 
 
@@ -208,7 +353,10 @@ async def submit_replay(
     *,
     db_path: Path,
     renderer: CliProgressRenderer,
-    replay_factory: ReplayFactory,
+    replay_factory: ReplayFactory | None = None,
+    headed: bool = False,
+    input_fn: Callable[[str], str] = input,
+    stream: TextIO | None = None,
     params: dict[str, Any] | None = None,
     run_id: str | None = None,
     row_index: int | None = None,
@@ -231,10 +379,42 @@ async def submit_replay(
         ),
     )
     kill_switch = KillSwitch()
-    executor = replay_factory(audit, gates, kill_switch, renderer)
+    runtime: MultiBodyRuntime | None = None
+
+    if replay_factory is not None:
+        executor = replay_factory(audit, gates, kill_switch, renderer)
+    else:
+        runtime = MultiBodyRuntime(headless=not headed)
+        executor = ReplayExecutor(
+            audit_store=audit,
+            gate_queue=gates,
+            kill_switch=kill_switch,
+            act=runtime.act,
+            probe=runtime.probe,
+            perceive=runtime.perceive,
+            on_event=renderer.handle_event,
+        )
+
+    stop_gate = asyncio.Event()
+    gate_task = asyncio.create_task(
+        run_gate_prompt_loop(
+            gates,
+            stop_event=stop_gate,
+            stream=stream,
+            input_fn=input_fn,
+        )
+    )
+
     active_run_id = run_id or f"replay-{uuid.uuid4().hex[:12]}"
     renderer.render_task_header(f"replay:{playbook.name}", row_index=row_index)
-    report = await executor.replay(run_id=active_run_id, playbook=playbook, params=params)
+    try:
+        report = await executor.replay(run_id=active_run_id, playbook=playbook, params=params)
+    finally:
+        stop_gate.set()
+        await gate_task
+        if runtime is not None:
+            await runtime.close()
+
     renderer._write(
         f"REPLAY [{report.status}] playbook={report.playbook_name} | "
         f"steps={report.steps_completed}/{report.steps_total} | llm_calls={report.llm_calls} | "
@@ -258,6 +438,33 @@ def main(
     args = _build_parser().parse_args(argv)
     renderer = CliProgressRenderer(stream=stream)
 
+    out_stream = stream if stream is not None else sys.stdout
+
+    if args.command == "pool-stats":
+        if not args.db.exists():
+            out_stream.write(f"ERROR: Database not found: {args.db}\n")
+            out_stream.flush()
+            return 1
+        summary = format_pool_stats(CallLedger(args.db), load_pool_config())
+        out_stream.write(summary + "\n")
+        out_stream.flush()
+        return 0
+
+    if args.command == "run-report":
+        if not args.db.exists():
+            out_stream.write(f"ERROR: Database not found: {args.db}\n")
+            out_stream.flush()
+            return 1
+        try:
+            text = format_run_report(AuditStore(args.db), run_id=args.run_id)
+        except KeyError as exc:
+            out_stream.write(f"ERROR: {exc}\n")
+            out_stream.flush()
+            return 1
+        out_stream.write(text + "\n")
+        out_stream.flush()
+        return 0
+
     if args.command == "replay":
         try:
             replay_params = parse_param_pairs(args.param)
@@ -268,9 +475,6 @@ def main(
             playbook = pb_store.load(args.playbook)
         except (CliInputError, PlaybookError) as exc:
             renderer._write(f"INPUT ERROR: {exc}")
-            return 1
-        if replay_factory is None:
-            renderer._write("No runtime replay factory wired; supply replay_factory in driver.")
             return 1
         replay_contexts = (
             [merge_row_context(replay_params, r) for r in replay_rows]
@@ -286,6 +490,9 @@ def main(
                     db_path=args.db,
                     renderer=renderer,
                     replay_factory=replay_factory,
+                    headed=bool(args.headed),
+                    input_fn=input_fn,
+                    stream=out_stream,
                     params=ctx,
                     row_index=replay_tag,
                 )
@@ -347,9 +554,23 @@ def main(
             )
         )
 
+    if args.live:
+        return asyncio.run(
+            run_live_task(
+                task_text,
+                db_path=args.db,
+                renderer=renderer,
+                headed=bool(args.headed),
+                router=router,
+                registry=registry,
+                input_fn=input_fn,
+                stream=out_stream,
+                kernel_factory=kernel_factory,
+            )
+        )
+
     renderer._write(
-        "Use --dry-plan to generate a validated DAG plan, or --plan-file with a runtime runner "
-        "(live end-to-end pilot lands in PR #14)."
+        "Specify --live (execute prompt), --dry-plan (preview DAG), or --plan-file <path>."
     )
     return 1
 
