@@ -48,7 +48,7 @@ from merlin.core.dsl import (
 from merlin.core.loop import PlanStep, RunPlan
 from merlin.core.planning import DagPlan, ToolRegistry, topological_order
 from merlin.core.verify import ObservationContext, ObservedElement, UrlContainsSpec
-from merlin.pool import ChatMessage, ChatRequest, ModelRouter, chat_json
+from merlin.pool import ChatMessage, ChatRequest, ModelRouter, PoolError, chat_json
 
 logger = logging.getLogger(__name__)
 
@@ -243,6 +243,7 @@ class MultiBodyRuntime:
 
     async def perceive(self) -> CompactPageState:
         """Observe active body; escalate via OCR/vision only if structure is absent/none."""
+        page = None
         if self._active_body == "web":
             page = await self._pw.page()
             state = await observe_web_page(page)
@@ -263,6 +264,23 @@ class MultiBodyRuntime:
                 element_count=len(state.elements),
             )
             return state
+
+        # Never waste OCR or remote vision egress on an unloaded initial about:blank tab.
+        if (
+            page is not None
+            and not state.elements
+            and (state.url or "") in ("", "about:blank")
+            and not state.title.strip()
+        ):
+            is_empty_blank = bool(
+                await page.evaluate(
+                    "() => !document.body || "
+                    "(document.body.childElementCount === 0 "
+                    "&& !(document.body.textContent || '').trim())"
+                )
+            )
+            if is_empty_blank:
+                return state
 
         shot_path: Path | None = None
         if self._active_body == "web":
@@ -294,8 +312,8 @@ class MultiBodyRuntime:
                 elements=esc_res.elements,
                 window_metadata=state.window_metadata,
             )
-        except EscalationExhaustedError as exc:
-            logger.warning("Perception escalation exhausted: %s", exc)
+        except (EscalationExhaustedError, PoolError) as exc:
+            logger.warning("Perception escalation unavailable (%s: %s)", type(exc).__name__, exc)
             return state
 
     async def decide(self, step: PlanStep, rendered: RenderedCompactState) -> Action:
@@ -317,9 +335,11 @@ class MultiBodyRuntime:
             "3. For clicking ('click'), pick an interactive element (e.g., 'button', 'link', "
             "'checkbox', 'radio', 'menuitem').\n"
             "4. Use 'select' for dropdowns, 'press' for shortcuts (e.g., 'enter', 'ctrl+s'), "
-            "or 'scroll_into_view' if a target row needs scrolling.\n"
+            "or 'scroll_into_view' to reveal off-screen rows.\n"
+            "5. Set \"press_enter\": true on 'type' whenever the step asks to press Enter "
+            "or submit the field (default is false).\n"
             "Return ONLY a JSON object, for example:\n"
-            '  {"verb": "type", "n": 3, "text": "..."}\n'
+            '  {"verb": "type", "n": 3, "text": "...", "press_enter": true}\n'
             '  {"verb": "click", "n": 4}\n'
         )
         req = ChatRequest(

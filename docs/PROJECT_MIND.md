@@ -1,9 +1,10 @@
 # MERLIN — Project Mind (Single-File AI & Team Context Handoff)
 
-> **Last updated:** 2026-12-21 (PKT)
+> **Last updated:** 2026-12-22 (PKT)
 > **Canonical repo:** `https://github.com/rayyansuleman75/MERLIN` (Public, `SHA-1`, `protect-main` Ruleset)
-> **Last verified commit on `main`:** `5ff84da` (`Merge pull request #13`) + **PR #14 (`GM-1` closeout, 90/90 tests, 76 mypy files)**
-> **Active phase:** **Phase 1 (`GM-1` Walking Skeleton) COMPLETE** (`dsl-v1-freeze` tag); next entry = **Phase 2 (`GM-2` Breadth & Gates)**.
+> **Last verified commit on `main`:** `56e8f15` (PR #24 merged) | **In-flight:** `feat/GM-2-evidence-closeout` (PR #25)
+> **Active phase:** **Phase 2 (`GM-2` Breadth & Gates)** — Code complete (`PR #15–#24` merged, `137+` tests); live `POOL-10`, `CMPT-03`, `W1`, `W2-GitHub`, `D1`, `MEM`, `FSOP`, `OCRV`, `G1/G2/G3/G5` verified; open items: `W2-TodoMVC` `item_rendered=False` finding & full 20-task `live_eval` sweep.
+> **Team reality:** Solo developer (`Rayyan Suleman`) building everything to spec; ignore academic calendar/deadlines and 3-person split for now.
 > **Purpose:** Authoritative living context file. Any new AI or contributor reads this file first, and updates it at **each phase gate (`GM-x`)** or before a long break.
 > **Security rule:** Never place API keys, `.env` values, passwords, private emails, share slugs, or raw ad-tracking URLs in this file.
 
@@ -21,7 +22,10 @@
    - Wrap Git commit messages containing `$` in **single quotes `'...'`** so PowerShell does not expand `$0` as a variable.
    - Always use `[sys.executable, ...]` in Python subprocesses (never bare `'python'`).
    - Do **not** overwrite `$env:Path` inside an activated `.venv` shell.
-   - Always pass `git --no-pager log ...` to avoid `less` pager traps.
+   - Use `-Encoding utf8` on `Get-Content` in PS 5.1 when printing UTF-8 files cleanly.
+   - Pipe multi-line PowerShell scripts via `@' ... '@ | powershell.exe -NoProfile -NonInteractive -Command -` or check in a `.ps1` invoked via `-File` (avoids Win32 nested-quote and double-quoted backtick stripping bugs).
+   - Always reconfigure child-script `sys.stdout` to UTF-8 (`if isinstance(sys.stdout, io.TextIOWrapper): sys.stdout.reconfigure(encoding="utf-8")`) so Windows `cp1252` pipes never corrupt `—` (`0x97`) or Urdu/RTL output.
+   - Always pass `git --no-pager` on `log`/`tag`/`branch`/`diff` to avoid `less` pager traps.
    - Never run `git checkout main; git branch -d ...` until **after** clicking *Confirm merge* on GitHub.
 7. **Reference-driven engineering (`ADR-007`):** Lock MERLIN's contract first. Install maintained libraries via lockfile (`pyproject.toml` + `environment.lock`). Study 2–3 permissive-license (`MIT`/`Apache-2.0`/`BSD`) repos only for edge-case patterns; never copy-paste random repo internals into MERLIN.
 8. **GitHub Actions CI:** Public repo uses `windows-latest` (`fetch-depth: 0`) with **`actions/checkout@v7`** and **`actions/setup-python@v7`** (Node 24; `v4`/`v5` deprecated after Node 20 removal in Sep 2026). Every PR runs secrets check + `ruff` + `mypy --strict` + `pytest` + `smoke_test.py --ci` + `kernel_changelog.py`.
@@ -59,22 +63,23 @@
 ### 8 Golden Invariants (`INV-1..8`, Doc 5 §2 — breach = stop work)
 | ID | Invariant | Status |
 |---|---|---|
-| `INV-1` | Irreversible actions without gate decision = `0` | **ACTIVE in `AuditStore` + `KernelLoop`** (`count_ungated_irreversible() == 0`; full `G1-G5` triggers in Phase 2) |
-| `INV-2` | Literal user data in stored `playbooks/` = `0` | `.gitignore` + CI tracked-file block active; distiller check pending `DIST-03` |
-| `INV-3` | Cost ledger total = `$0.00` | Enforced at Pydantic (`le=0.0`) + SQLite `CHECK (cost_usd = 0.0)` |
-| `INV-4` | No gate times out into execution (indefinite block) | **ACTIVE in CI** (`CT-GATE`: `GateQueue.wait_for_decision` has no timeout) |
-| `INV-5` | Kernel blindness (no target names/URLs in `merlin/core/`) | **ACTIVE in CI** (`tests/unit/test_inv5_kernel_blindness.py`) |
-| `INV-6` | Append-only, tamper-evident hash-chained audit log | **ACTIVE in CI** (`CT-AUD`: SHA-256 chain + SQLite append-only triggers) |
-| `INV-7` | Closed egress boundary (gate screenshots + tier-3 vision only) | Pending `OCRV`/`GATE` |
-| `INV-8` | Pause on real user input `<=200 ms` during synthetic actuation | Pending `UIAA-02` |
+| `INV-1` | Irreversible actions without gate decision = `0` | **ACTIVE** (`AuditStore.count_ungated_irreversible()`, `KernelLoop`, `G1/G2/G3/G5`, `EvalRunner` `live_eval` guard) |
+| `INV-2` | Literal user data in stored `playbooks/` = `0` | **PARTIAL-ACTIVE** (`.gitignore` + CI tracked block + `run_live_task()` refuses saving unparameterized `TypeAction` literals; full `DIST-03` manifest audit in Phase 3) |
+| `INV-3` | Cost ledger total = `$0.00` | **ACTIVE** (Pydantic `le=0.0` + SQLite `CHECK (cost_usd = 0.0)` in `CallLedger`, `AuditStore`, `EvalResultStore`) |
+| `INV-4` | No gate times out into execution (indefinite block) | **ACTIVE** (`GateQueue.wait_for_decision` has no timeout param, `CT-GATE` signature proof, `CLI-03` EOF notice) |
+| `INV-5` | Kernel blindness (no target names/URLs in `merlin/core/`) | **ACTIVE** (`tests/unit/test_inv5_kernel_blindness.py` in CI; all target quirks live in `profiles/`) |
+| `INV-6` | Append-only, tamper-evident hash-chained audit log | **ACTIVE** (`AuditStore` SHA-256 chain + SQLite abort triggers, preserved across `KRN-03` `resume_plan()`) |
+| `INV-7` | Closed egress boundary (gate screenshots + tier-3 vision only) | **ACTIVE** (`EgressAuditStore` `vision_egress_log` enforces non-empty `reason` + `ArtifactStore(kind="tier3")`) |
+| `INV-8` | Pause on real user input `<=200 ms` during synthetic actuation | **ACTIVE** (`IdleGuard` `GetLastInputInfo` + `GetAncestor(GA_ROOT)` + per-unit `KEYEVENTF_UNICODE` checks in `input.py`) |
 
 ---
 
 ## 3. Verified Local Environment & Tooling
 
 - **Workspace:** `D:\FYP_Project` *(Note: an older unrelated `D:\FYP\MERLIN\` folder exists on disk — never confuse or mix them.)*
-- **OS:** Windows 11 `10.0.26300.0` (26H2), **150% DPI scaling** (`BoundingRectangle = 1.5x LogicalSize`)
-- **Python:** `3.12.10` in `.venv\` (`pyproject.toml` requires `>=3.11`; `environment.lock` pins exact versions incl. `playwright==1.66.1`, `pydantic==2.14.4`, `httpx>=0.28`, `pywinauto==0.6.9`, `pywin32==312`, `comtypes==1.5.0`, `PyYAML==6.0.5`, `python-dotenv==1.2.4`, `pytest==9.2.0`, `pytest-asyncio==1.5.0`, `ruff==0.17.8`, `mypy==2.5.0`, `types-PyYAML==6.0.12.20261217`)
+- **Volumes:** `C:\` (`~14.05 GB` free) & `D:\` (`~65.34 GB` free) — true separate NTFS volumes verified in `CT-FSOP` `1.2 GB` cross-volume test.
+- **OS & OCR:** Windows 11 `10.0.26300.0` (26H2), **150% DPI scaling** (`BoundingRectangle = 1.5x LogicalSize`), native `Windows.Media.Ocr` WinRT verified (`ProfileEngine=True`, `MaxDim=10000`) via built-in Windows PowerShell 5.1 `.ps1` bridge (zero new pip dependencies).
+- **Python:** `3.12.10` in `.venv\` (`pyproject.toml` requires `>=3.11`; `environment.lock` pins exact deps; optional `pypdf`/`openpyxl`/`python-pptx` checked lazily in `tools/executors.py` raising `ToolDependencyError`, `.csv` native via stdlib).
 - **Git / Node / Winget:** Git `2.56.1.windows.2`, Node `24.18.0`, Winget `1.30.320`, `gh` CLI not installed
 - **Everything Search:** Everything `1.4.1.1032 (x64)` Standard (NOT Lite — Service PID in Session 0 + tray GUI PID in Session 1; `D:\` NTFS indexed) + `es.exe` `1.1.1.40` on User `PATH` (`C:\Users\UserDead\AppData\Local\Microsoft\WinGet\Packages\voidtools.Everything.Cli_Microsoft.Winget.Source_8wekyb3d8bbwe\es.exe`)
 - **Secrets (`.env`, git-ignored):** `GROQ_API_KEY` (len 56), `GEMINI_API_KEY` (len 53), `OPENROUTER_API_KEY` (len 73) — all verified `SET`. `.env.example` stays blank in Git.
@@ -85,7 +90,7 @@
 ## 4. Known Doc Contradictions & Open Decisions (Do Not Forget)
 
 1. **`KRN-01` (CLOSED — `ADR-017`, `bd6d8f8`):** Locked on **hand-rolled Python `asyncio` state machine + SQLite checkpoints** (Proposal p. 9, Doc 1 `R6`, zero LangGraph CVE/RAM overhead, full control over `INV-1/4/6`). Note: `~200 lines` was only a size estimate, never a line limit.
-2. **`G4` / `GATE-05` (DEFERRED to `GATE` / Phase 6):** Doc 4 marks `FR-GATE-04` (foreign-playbook approval) priority `Could`, Doc 3 schedules it in Phase 6, while Doc 2 `M2.2` says "all five gates G1-G5". Resolve cleanly when building `GATE` (likely `G1, G2, G3, G5` at `GM-2`).
+2. **`G4` / `GATE-05` (CLOSED — `ADR-025`):** `G1, G2, G3, G5` are the binding `GM-2` gates; `G4` (`GATE-05` foreign-playbook gate) is formally deferred to Phase 6 (`M6.1`) per Doc 4 `FR-GATE-04` (`Could`).
 3. **Remote client transport (`GATE-06`, DEFERRED to Phase 5):** Proposal uses Capacitor + Supabase Realtime (no cloud auth); Docs 1-5 use Supabase Auth + FCM + `localhost` WS (`EI-CM-3` forbids remote kernel exposure in v1). Unify behind one transport interface in `GATE-06` and align outbound gate screenshots with `EI-CM-2`/`INV-7`.
 4. **`DIST-05 <-> RPLY-01` cycle & `M1.5` clash (`ADR-004`):** Fixed by building `RPLY-01` against a static fixture playbook *before* `DIST-05`, and shipping a minimal pilot distill/replay slice inside Phase 1 (`GM-1`) before hardening in Phase 3 (`GM-3`).
 5. **Gap Analysis errors (external PDFs):** Claims *"Claude is also our own planning model"* (violates `$0.00` — ignore!); maps `P1`/`P5`/`P7` to wrong SRS IDs (`FR-PLN-01`, `FR-AUD-01`, `FR-PB-07`) and cites missing Step 0c IDs (`NFR-PRV-01`, `FR-SCP-01`).
@@ -96,10 +101,18 @@
    - **OpenRouter:** `:free` models capped at **`20 RPM / 50 RPD`** (without `$10` top-up; failed calls count).
    - **Cerebras:** Excluded from default config (switched Dec 2026 to `$5` 30-day credit requiring payment card).
    - **Mistral:** Deferred until verified in console (YAML-only addition later).
-8. **Small technical debt items tracked honestly:**
-   - `scripts/pool_discover.py` `--live-smoke` default still names `("groq-small", "gemini-flash")` (switch to tier-based selection when touched).
-   - `merlin/adapters/action/cdp.py` `screenshot()` writes to relative `Path("screenshots")` with `abs(hash(...))` filename (tie to run-scoped `AUD-02` folder in Phase 2, plus add region crop `CDP-04`).
-   - `merlin/adapters/action/uia_act.py` uses temporary `click_input`/`type_keys` fallbacks (replace with `GetLastInputInfo` idle guard `INV-8` + verified foreground + Unicode ladder in `UIAA-02`/`UIAA-03`).
+8. **`NFR-7` Kernel Revision Budget & Open Technical Debt (Do Not Forget!):**
+   - **`NFR-7` status:** `scripts/kernel_changelog.py` counts **`10`** total commits touching `merlin/core/` (`7` Phase 0–1 + **`3` of `<=4` Phase 2 expansion revisions**: PR #15 `ff89ec4`, PR #16 `5e8621c`, PR #21 `2964286` — **1 revision headroom remaining**).
+   - **Live `EvalRunner` adapter (`GM-2` blocker):** `dag_to_run_plan()` in `merlin/runtime.py` supports only the 7 GUI `LIVE_TOOL_NAMES`, and `EvalRunner` defaults to `_default_harness_factory` (`mode="harness_smoke"`). Before running live `GM-2` 20-task benchmarks, wire a `live_eval_adapter_factory` combining `MultiBodyRuntime`, `build_default_tool_executors`, `TargetResolver`, `PerceptionEscalator`, `ArtifactStore`/`EgressAuditStore`, and `execute_dag_parallel`.
+   - **Resolved Phase 1 debt:** `cdp.py` screenshot/region (`AUD-02` `ArtifactStore` + `clip` in PR #16) and `uia_act.py` temporary fallbacks (guarded `SendInput` + `IdleGuard` + 3-rung Urdu/RTL ladder in PR #17) are fixed.
+   - **Remaining minor follow-ups:**
+     - `merlin/core/distiller.py` `_infer_gate_kind()`: `"G1" in gate_id` substring check can misclassify UUID gate IDs — fix in Phase 3 (`DIST-02/03`) alongside full manifest literal auditing (`DIST-03`).
+     - `merlin/core/replay.py`: calls `perceive()` unconditionally on every replay step — benchmark against `NFR-2` (`p50 <= 150 ms/step`) in Phase 3 (`RPLY-04`).
+     - `merlin/clients/cli/gates_prompt.py`: `asyncio.to_thread(input)` blocks until Enter if halted externally — resolved cleanly by async daemon/WS transport in Phase 5 (`GATE-06`).
+     - `scripts/pool_discover.py`: `--live-smoke` default still names `("groq-small", "gemini-flash")`.
+     - `scripts/kernel_changelog.py`: reports genesis total (`10`) rather than splitting Phase 0–1 (`7`) vs. post-`dsl-v1-freeze` expansion count (`3`).
+     - `docs/DECISIONS.md`: Module Completion Certificates table still shows Phase 1 statuses (`CMPT`..`EVAL` need `GM-2` updates), plus misplaced `ADR-010` bullet above the table.
+     - Live Gemini vision (`OCRV-02`) latency remains unmeasured until live `EVAL` (mock-tested in `CT-OCRV #2`).
 
 ---
 
@@ -121,7 +134,17 @@
 | **PR #11** (`bd6d8f8`) | `feat/KRN-02-05-kernel-loop` | `loop.py` (`KRN-02`, `CheckpointStore`), `kill_switch.py` (`RegisterHotKey` `Ctrl+Alt+F12`), `kernel_changelog.py` (`NFR-7`), `CT-KRN`, `ADR-019` | **MERGED (75/75)** |
 | **PR #12** (`0ec0ace`) | `feat/PLN-01-03-grounded-planner` | `registry.json` (20 Doc 1 §6.4 tools), `registry.py`, `validator.py` (`graphlib`), `planner.py` (`OK`/`BLOCKED` + 1 repair retry), `CT-PLN`, `ADR-020` | **MERGED (82/82)** |
 | **PR #13** (`5ff84da`) | `feat/CLI-01-02-terminal-client` | `merlin/clients/cli/` (`params.py`, `renderer.py`, `app.py`, `__main__.py`), `ModelRouter.ledger` property, `test_cli_01_02.py`, `ADR-021` | **MERGED (86/86)** |
-| **PR #14** *(GM-1)* | `feat/RPLY-DIST-gm1-skeleton` | `playbook.py`, `distiller.py`, `replay.py`, `merlin/runtime.py`, CLI `replay`, `DSL_FROZEN=True`, `gm1_pilot_demo.py`, `GM1` capture, `ADR-022/023`, `PROJECT_MIND.md` | **GM-1 COMPLETE (90/90)** |
+| **PR #14** (`b84dc59`) | `feat/RPLY-DIST-gm1-skeleton` | `playbook.py`, `distiller.py`, `replay.py`, `merlin/runtime.py`, CLI `replay`, `DSL_FROZEN=True`, `gm1_pilot_demo.py`, `GM1` capture, `ADR-022/023`, `PROJECT_MIND.md` | **MERGED (GM-1, 90/90)** |
+| **PR #15** (`f515aba`) | `feat/CLI-03-05-live-prompt` | `CLI-03/05`, `POOL-09`, `--live` DAG mode, `AuditStore.list_runs()`, `ReplayExecutor` perceive hook, Shadow/iframe `_ensure_stamped()`, `INV-2` `TypeAction` guard (`CLI-04` deferred), `ADR-024/025` *(Ph2 `core/` #1)* | **MERGED (95/95)** |
+| **PR #16** (`124bfd5`) | `feat/DOM-CDP-AUD-02-web-hardening` | `DOM-04` (`scroll_into_view` additive verb + `scroll_virtual_list`), `CDP-02..04` (downloads, 4 `wait_until` modes, region `clip`), `AUD-02` (`ArtifactStore`), iframe `_locate_element`, `ADR-026` *(Ph2 `core/` #2)* | **MERGED (102/102)** |
+| **PR #17** (`733b7b1`) | `feat/UIAA-02-04-UIA-05-desktop-profiles` | `UIAA-02..04` (`input.py` `IdleGuard` `INV-8`, 40B `INPUT`, `CF_UNICODETEXT` restore, `KEYEVENTF_UNICODE` Urdu/RTL, `press`, `SelectionItem`), `UIA-05` (`profiles/gm0_apps.yaml` 11 apps), Notepad cleanup, `ADR-027` | **MERGED (108/108)** |
+| **PR #18** (`cea13a2`) | `feat/OCRV-01-04-escalation-tiers` | `OCRV-01..04` (`_win_ocr.ps1` + `ocr.py`, `ImageAttachment` + Gemini `inlineData` + router `NoVisionSupport`, `vision.py` `EgressAuditStore` `INV-7`, `escalation.py` `NFR-6` `<5%`), `ADR-028` | **MERGED (112/112)** |
+| **PR #19** (`e56b54e`) | `feat/FSOP-01-06-filesystem-ops` | `FSOP-01..06` (`fsops.py`: `1.2 GB` cross-volume `D:<->C:` move + crash-injection, case-collision preflight, `.merlin_trash` quarantine/restore/retention, time-boxed scan, NTFS junction guard, `es_search` `<1s`), `ADR-029` | **MERGED (119/119)** |
+| **PR #20** (`4064340`) | `feat/MEM-01-05-memory-resolution` | `MEM-01..05` (`merlin/memory/`: up/down migrations, temporal `target_memory`, `L0->L1->L2->L3+G3->L0` cascade, `ResolutionMetricsStore`, `ProfileMemoryStore` CAPTCHA demotion), `ADR-030` | **MERGED (122/122)** |
+| **PR #21** (`1106ce9`) | `feat/KRN-03-VER-GATE-PLN-core-batch` | `VER-03/04`, `KRN-03` (`resume_plan()` 20-kill fuzz), `GATE-02..04/07` (`G1/G2/G3/G5`, `INV-4`), `PLN-04..06` (ambiguity gate, branch-only replan, level-parallel `R14` scheduler), `ADR-031` *(Ph2 `core/` #3)* | **MERGED (127/127)** |
+| **PR #22** (`8d0b762`) | `feat/CLI-04-POOL-10-tools` | `CLI-04` (`cli/control.py` + `status`/`kill`/`resume`), `POOL-10` (`pool_burst_drill.py`), `adapters/tools/executors.py` (12 non-GUI tools), `ADR-032` | **MERGED (130/130)** |
+| **PR #23** (`90620ac`) | `feat/CMPT-03-EVAL-01-04-suite` | `CMPT-03` (10 fixtures + `cmpt_recall_report.py`), `EVAL-01..04` (`merlin/evals/*`, 20 tasks `evals/tasks/*.json`, `eval_report.py`), UTF-8 stdout fix, `ADR-033` | **MERGED (134/134)** |
+| **PR #24** (`56e8f15`) | `feat/runtime-live-wiring-gm2` | Full-stack `MultiBodyRuntime` (`ArtifactStore`, profiles, escalation, `fs.*`, `execute_tool`, `probe()` text/`last_value`) + `merlin/evals/live_adapter.py`, `ADR-034` | **MERGED (137/137)** |
 
 ---
 
@@ -137,7 +160,7 @@
 - `.github/workflows/ci.yml` — `windows-latest` (`fetch-depth: 0`), `permissions: contents: read`, blocks tracked `.env`/`playbooks/`/`.merlin_trash/`, installs from `environment.lock`, installs Chromium, runs `ruff`, `mypy`, `pytest -v`, `smoke_test.py --ci`, and `kernel_changelog.py` (`NFR-7`).
 
 ### Docs & Evidence (`docs/`)
-- `docs/DECISIONS.md` — `ADR-001` through `ADR-021` + Module Completion Certificates table.
+- `docs/DECISIONS.md` — `ADR-001` through `ADR-032` (`ADR-033` in PR #23) + Module Completion Certificates table.
 - `docs/RISKS.md` — Risk register `R1-R15` (seeded from Doc 1 §10).
 - `docs/SECRETS_CONVENTIONS.md` — `.env`, DPAPI (`EI-SW-7`), git-ignored `playbooks/`, leak rotation rules.
 - `docs/PROJECT_MIND.md` — This single-file AI handoff & living progress log.
@@ -154,62 +177,63 @@
 - `merlin/core/__init__.py` — Re-exports `CMPT` public API.
 - `merlin/core/compact.py` (`CMPT-01..02`) — `ElementRecord`, `CompactPageState`, `RenderedCompactState`, `count_tokens()` (`ceil(len/6)` alnum, `ceil(len/2)` punct), `render_header()`, `render_element_line()` (masks `is_password=True` as `"***"`, truncates values/labels at 120 chars, omits redundant `enabled` on fields with `value`/`options`/`required`), `render_window_metadata_lines()`, `render_compact_state()` (interactive-first `<=6000`-token cap, preserves `[windows]` metadata, optional `stable_sort` by bounds).
 - `merlin/core/dsl/__init__.py` — Re-exports DSL v1 API.
-- `merlin/core/dsl/models.py` (`DSL-01`) — `DSL_VERSION = 1`, `V1_VERB_NAMES` (15 verbs: `click`, `type`, `select`, `press`, `scroll`, `navigate`, `launch`, `read`, `wait_until`, `screenshot`, `ask_user`, `hitl_gate`, `fs` [`move`/`copy`/`delete`/`scan`], `done`, `fail`), Pydantic v2 discriminated union `Action`, `ResultEnvelope`.
-- `merlin/core/dsl/parser.py` (`DSL-02`) — `parse_action()` accepting JSON/dict (flat or nested `args`, `fs.*` mapping) **and** call syntax via safe `ast.parse` (blocks `import`, `eval`, `exec`, `os.system`, `subprocess`, `shutil.rmtree`, `__import__`, `open`, `builtins`, `globals`, `locals`; **does NOT block `read`**!). Typed errors: `DslParseError`, `UnknownVerbError`, `InvalidArgumentsError`, `AdversarialInputError`.
-- `merlin/core/dsl/interpolate.py` (`DSL-04`) — `interpolate_value()`, `interpolate_action()` resolving `$param`, `$row.*`, `$ref.*` (flat or nested dicts); raises `MissingParamError` if absent.
-- `merlin/core/dsl/dispatch.py` (`DSL-03`) — `ActionDispatcher` (`register`, `has_handler`, `execute`) measuring latency and wrapping results/errors/artifacts in `ResultEnvelope`.
-- `merlin/core/verify.py` (`VER-01..02`) — Discriminated `Postcondition` union (`url_contains`, `value_matches`, `element_state`, `file_exists`, chunked `hash`, `process_exit`), pure `evaluate_postcondition()`, async `poll_postcondition()` (`250 ms` @ `<=10 s`, injectable clock/sleeper).
-- `merlin/core/gates.py` (`GATE-01`, `INV-4`) — `EvidencePack`, `GateRequest`, `GateDecision`, SQLite `gate_queue` (`GATE_WAIT`/`DECIDED`), `GateQueue.wait_for_decision()` (zero timeout parameter — blocks indefinitely).
-- `merlin/core/audit.py` (`AUD-01, 03`, `INV-1`, `INV-6`) — `AuditStore` (`audit_runs`, `audit_steps`, `audit_gates`, `audit_llm_calls`), `BEGIN IMMEDIATE` SHA-256 `prev_hash`->`entry_hash` chain, SQLite `BEFORE UPDATE`/`DELETE` abort triggers, `verify_run_integrity()`, `count_ungated_irreversible()`.
-- `merlin/core/kill_switch.py` (`KRN-04`, `R7`) — Thread-safe `KillSwitch` + `Win32HotkeyListener` (`RegisterHotKey` `Ctrl+Alt+F12`, `MOD_NOREPEAT`, AV-safe vs low-level hooks).
-- `merlin/core/loop.py` (`KRN-02`, `CheckpointStore`) — `LEGAL_TRANSITIONS`, `KernelStateMachine`, `PlanStep`, `RunPlan`, `RunReport`, `TrajectoryEntry`, `CheckpointStore`, and `KernelLoop.execute_plan()` enforcing `GATE_WAIT`, retry `<=2`, kill-switch halts, and audit/trajectory recording.
-- `merlin/core/planning/__init__.py` — Re-exports grounded planning API.
-- `merlin/core/planning/registry.py` (`PLN-01`) — `ToolParamSpec`, `ToolSpec`, `ToolRegistry`, `load_tool_registry()`, `validate_tool_exists()` (`UnknownToolError`).
-- `merlin/core/planning/validator.py` (`PLN-03`) — `DagNode`, `DagPlan`, `BlockedPlan`, `PlannerEnvelope`, `PlanValidationError`, stdlib `graphlib.TopologicalSorter` cycle check, `$output` ancestor resolution, param presence/type checks (incl. `bool` vs `int`), `topological_order()`.
-- `merlin/core/planning/planner.py` (`PLN-02`) — `build_planner_messages()`, `plan_task()` on `large` tier with `OK`/`BLOCKED` output and 1 validation-repair retry (`FS-3`).
-- `merlin/core/playbook.py` (`PlaybookV1`) — Schema v1 (`DSL_VERSION = 1`, `DSL_FROZEN = True` in `dsl/models.py`), `ElementFingerprint`, `PlaybookStore` (`playbooks/`).
-- `merlin/core/distiller.py` (`DIST-01, 02`) — SQLite `TrajectoryStore` (`run_trajectories`) and `distill_trajectory()` parameterizing bound literals and preserving all gates verbatim.
-- `merlin/core/replay.py` (`RPLY-01`) — Zero-LLM `ReplayExecutor` with `$row`/`$param` interpolation, active `poll_postcondition` verification, blocking gates, kill switch, and audit trail.
-- `merlin/runtime.py` — `MultiBodyRuntime` outside `core/` bridging `KernelLoop`/`ReplayExecutor` across Web (`Playwright`) and Desktop (`UIA`, refreshing cache after `LaunchAction`).
+- `merlin/core/dsl/models.py` (`DSL-01`, `DOM-04`) — `DSL_VERSION = 1`, `DSL_FROZEN = True`, `V1_VERB_NAMES` (strictly frozen 15 verbs), `ADDITIVE_VERB_NAMES` (`scroll_into_view`), `ALL_VERB_NAMES`, optional `ScreenshotAction.region`, Pydantic v2 discriminated union `Action`, `ResultEnvelope`.
+- `merlin/core/dsl/parser.py` (`DSL-02`) — `parse_action()` accepting JSON/dict and safe `ast.parse` call syntax against `ALL_VERB_NAMES` (**does NOT block `read`**). Typed errors: `DslParseError`, `UnknownVerbError`, `InvalidArgumentsError`, `AdversarialInputError`.
+- `merlin/core/dsl/interpolate.py` (`DSL-04`) — `interpolate_value()`, `interpolate_action()` resolving `$param`, `$row.*`, `$ref.*` (raises `MissingParamError`).
+- `merlin/core/dsl/dispatch.py` (`DSL-03`) — `ActionDispatcher` measuring latency and wrapping results/errors/artifacts in `ResultEnvelope`.
+- `merlin/core/verify.py` (`VER-01..04`) — 6 `Postcondition` schemas, `evaluate_postcondition()`, `poll_postcondition()` (`250 ms` @ `<=10 s`), `run_failure_ladder()` (logged `retry <=2 -> escalate -> replan`), `requires_unverifiable_confirmation()`.
+- `merlin/core/gates.py` (`GATE-01..04, 07`, `INV-4`) — `GateQueue` (no timeout), `BatchManifest`, `build_g1_request`, `build_g2_request`, `resolve_g2_release` (retains per-item gates on anomalies), `build_g3_request`, `build_g5_captcha_request`, `extract_g5_human_answer`.
+- `merlin/core/audit.py` (`AUD-01..03`, `INV-1`, `INV-6`, `DAT-4`) — `AuditStore` (SHA-256 chain + abort triggers, `list_runs()`, `count_ungated_irreversible()`), `ArtifactStore` (`artifacts/audit/<run_id>/`, default retain-all + configurable `retention_days`/`max_total_bytes`).
+- `merlin/core/kill_switch.py` (`KRN-04`, `R7`) — Thread-safe `KillSwitch` + Win32 `RegisterHotKey` (`Ctrl+Alt+F12`).
+- `merlin/core/loop.py` (`KRN-02..03`) — `LEGAL_TRANSITIONS`, `KernelStateMachine`, `CheckpointStore`, `KernelLoop.execute_plan()`, idempotent `resume_plan()`, opt-in `require_postcondition`.
+- `merlin/core/planning/{__init__,registry,validator}.py` (`PLN-01, 03`) — 20-tool registry loader, `DagPlan`/`BlockedPlan`, `graphlib` validator, `topological_order()`.
+- `merlin/core/planning/planner.py` (`PLN-02, 04, 05`) — Large-tier `plan_task()` (1 repair retry), `detect_task_ambiguities()` / `clarify_if_ambiguous()`, branch-only `replan_failed_branch()`.
+- `merlin/core/planning/scheduler.py` (`PLN-06`, `R14`) — `build_execution_levels()`, level-parallel `BucketRegistry`-aware `execute_dag_parallel()` serializing `browser.*` / `uia.*`.
+- `merlin/core/playbook.py` (`PlaybookV1`) — Schema v1 + `ElementFingerprint` + `PlaybookStore` (`playbooks/`).
+- `merlin/core/distiller.py` (`DIST-01, 02`) — SQLite `TrajectoryStore` + `distill_trajectory()`.
+- `merlin/core/replay.py` (`RPLY-01`) — Zero-LLM `ReplayExecutor` with optional `perceive` hook + explicit error event emission.
+- `merlin/runtime.py` — `MultiBodyRuntime` + `dag_to_run_plan()` (`browser.*`/`uia.*`, measured latency, path-aware navigate verify, `LaunchAction` window attach).
 
 ### Model Pool (`merlin/pool/`)
 - `merlin/pool/__init__.py` — Re-exports all pool symbols.
-- `merlin/pool/models.py` — `Tier`, `Role`, `ChatMessage`, `ChatRequest`, `ChatUsage`, `ChatResponse` (`cost_usd` locked `ge=0.0, le=0.0`), `RateLimits`, `ProviderConfig` (`api_key_env` must be `UPPER_SNAKE_CASE`), `PoolConfig`, error hierarchy (`PoolError`, `ProviderConfigError`, `ProviderAuthError`, `RateLimitError`, `TransientProviderError`, `ModelUnavailableError`, `MalformedOutputError`, `AllProvidersFailedError`).
+- `merlin/pool/models.py` — `Tier`, `Role`, `ImageAttachment`, `ChatMessage` (with `images`), `ChatRequest`, `ChatUsage`, `ChatResponse` (`cost_usd` locked `ge=0.0, le=0.0`), `RateLimits`, `ProviderConfig`, `PoolConfig`, error hierarchy.
 - `merlin/pool/protocol.py` — `@runtime_checkable` `LLMProvider` protocol (`provider_id`, `model`, `async chat()`).
 - `merlin/pool/registry.py` — Strict YAML loader (`load_pool_config()`, default `providers.yaml` beside module).
 - `merlin/pool/providers.yaml` — Live config: `groq-small` (`openai/gpt-oss-20b`, prio 1, `10/100/8K/200K`), `groq-qwen` (`qwen/qwen3.8-27b`, small, prio 2, `10/100/8K/200K`), `groq-large` (`openai/gpt-oss-120b`, prio 2, `10/100/8K/200K`), `gemini-flash` (`gemini-3.5-flash-lite`, large, prio 1), `gemini-vision` (`gemini-3.5-flash-lite`, vision, prio 1), `openrouter-free` (`openrouter/free`, small, prio 10, `20/50`).
 - `merlin/pool/mock.py` — `DeterministicMockProvider` + `MockStep` (zero network, byte-identical replay).
 - `merlin/pool/openai_compat.py` (`POOL-02`) — Generic `httpx` `/chat/completions` adapter (`AsyncHTTPTransport(retries=2)`, maps `401/403`, `404`, `429` + `Retry-After`, `5xx`, `400 json_validate_failed` -> `MalformedOutputError`).
-- `merlin/pool/gemini.py` (`POOL-03`) — REST `v1beta` `:generateContent` adapter (key strictly in `x-goog-api-key` header, `systemInstruction`, `responseMimeType`, filters `thought` parts, `AsyncHTTPTransport(retries=2)`).
+- `merlin/pool/gemini.py` (`POOL-03`, `OCRV-02`) — REST `v1beta` `:generateContent` adapter (key in `x-goog-api-key` header, `inlineData` images, `systemInstruction`, `responseMimeType`, filters `thought` parts, `AsyncHTTPTransport(retries=2)`).
 - `merlin/pool/ledger.py` (`POOL-04`) — `CallLedger` SQLite `llm_call_ledger` table (`WAL` set once in `__init__`, `timeout=30.0`, deterministic `conn.close()` via `@contextmanager`, `CHECK (cost_usd = 0.0)`), `record_success()`, `record_error()`, `list_entries()`, `summary_by_provider()`, `total_cost_usd()`.
 - `merlin/pool/discovery.py` — Zero-quota read-only `GET /models` catalog discovery (filters `prompt-guard`, `safeguard`, `whisper`, `tts`, `orpheus`, `playai`, `embed`, `rerank`, `moderation`, `guard-`, `compound`, `lyria`, `-image`, and non-zero OpenRouter pricing).
 - `merlin/pool/bucket.py` (`POOL-07`) — `AsyncProviderBucket` + `BucketRegistry`: reserve-slot sliding-window `RPM`/`RPD` + token-bucket `TPM`, `time.perf_counter()` clock, `while remaining > 1e-9` early-wakeup guard, `max_wait_s` fail-fast cascade trigger.
-- `merlin/pool/router.py` (`POOL-05..06`) — `ModelRouter` (`chat()`, `chat_with_trace()`, `.ledger` property), `build_default_adapter()`, `estimate_request_tokens()`, passive cooldown table (`429` retry-after/60s, `404`/`401` 24h, `5xx` 15s), empty-content quality-fail cascade, logs every hop to `CallLedger`.
+- `merlin/pool/router.py` (`POOL-05..06`, `OCRV-02`) — `ModelRouter`, `build_default_adapter()`, `estimate_request_tokens()` (+258 tok/image), skips `supports_vision=False` on image requests (`NoVisionSupport` hop), passive cooldowns, quality-fail cascade, `CallLedger` logging.
 - `merlin/pool/structured.py` (`POOL-08`) — `extract_json_text()`, `chat_json()`, `chat_structured()` (strips markdown fences, 1 automated repair retry with exact error, raises `MalformedOutputError` on 2nd failure).
 
 ### Adapters (`merlin/adapters/`)
-- `merlin/adapters/perception/dom.py` (`DOM-01..03, 05`) — `PlaywrightManager` (async Chromium, headless default, optional `user_data_dir` persistent profile, `capture_screenshot` full-page), `extract_dom_elements()` (V8 JS walker piercing open Shadow DOM & same-origin iframes, stamps `data-merlin-id`), `observe_web_page()`.
-- `merlin/adapters/action/cdp.py` (`CDP-01, 04`) — `WebActuator` (`navigate`, `click`, `type`, `select`, `read`, `wait_until`, `screenshot`, `done`, `fail`) + `register_web_executors()`.
-- `merlin/adapters/perception/uia.py` (`UIA-01..02`) — `get_uia_pattern()` safe helper (avoids `hasattr` `NoPatternInterfaceError` trap), `UiaDesktopManager` (`list_windows`, `find_window`, `observe_window` using `target.descendants()` + non-zero bounds + expanded `_UIA_ROLE_MAP`, pattern inventory, `IsPassword`, live element cache).
-- `merlin/adapters/action/uia_act.py` (`UIAA-01`) — `UiaActuator` pattern-first (`Invoke` -> `Toggle` -> `ExpandCollapse`; `ValuePattern.SetValue` for `type`/`read`; non-blocking `launch` + `done`/`fail`) + `register_desktop_executors()`.
-- `merlin/adapters/tools/registry.json` (`PLN-01`, Doc 1 §6.4) — Data-driven JSON catalog of 20 initial tools (`web.search`, `http.download`, `pdf.extract`, `llm.summarize`, `pptx.build`, `xls.read/write`, `fs.*`, `es.search`, `notify`, `browser.*`, `uia.*`) with `irreversible` & `default_gate` flags.
+- `merlin/adapters/perception/dom.py` (`DOM-01..05`) — `PlaywrightManager` (full + `clip` region screenshot), V8 Shadow/same-origin-iframe walker, `observe_web_page()`, `scroll_virtual_list()`.
+- `merlin/adapters/perception/uia.py` (`UIA-01..02`) — `get_uia_pattern()` safe helper, `UiaDesktopManager` (`list_windows`, `find_window`, `observe_window`, `get_element`).
+- `merlin/adapters/perception/profiles.py` (`UIA-05`) — `AppProfileStore` loading `profiles/gm0_apps.yaml` (`match_desktop`, exact-host `match_web`, `select_perception_mode`).
+- `merlin/adapters/perception/{ocr.py, _win_ocr.ps1}` (`OCRV-01`) — Built-in PS 5.1 WinRT `Windows.Media.Ocr` wrapper returning `OcrResult` (text, offset boxes) + pseudo-`ElementRecord`s.
+- `merlin/adapters/perception/vision.py` (`OCRV-02`, `INV-7`) — `EgressAuditStore` (`vision_egress_log`) + `RemoteVisionEscalator` via `ModelRouter`.
+- `merlin/adapters/perception/escalation.py` (`OCRV-03`, `NFR-6`) — `PerceptionEscalator` (`structure -> ocr -> vision`) + `EscalationCounter` (`<5%` `nfr6_ok`).
+- `merlin/adapters/action/cdp.py` (`CDP-01..04`, `DOM-04`) — `WebActuator` (Shadow/iframe `_locate_element`, `scroll_into_view`, 4-mode `wait_until` `url:/title:/element:/value:`, non-overwriting `click_and_download`, `ArtifactStore` + region `screenshot`).
+- `merlin/adapters/action/input.py` (`UIAA-02..04`, `INV-8`) — Pure `ctypes` 40B `INPUT`, `IdleGuard` (`GetLastInputInfo` + `GetAncestor(GA_ROOT)`), `send_mouse_click`, `send_key_combo`, `send_clipboard_paste`, `send_unicode_text` (Urdu/RTL).
+- `merlin/adapters/action/uia_act.py` (`UIAA-01..04`) — Pattern-first (`Invoke`/`Toggle`/`ExpandCollapse`/`SelectionItem`), 3-rung text ladder (`ValuePattern -> ClipboardPaste -> UnicodeSendInput`), `press`, `open_launcher`/`save_document`/`open_alt_menu`.
+- `merlin/adapters/action/fsops.py` (`FSOP-01..06`, `R15`) — Reparse/junction guards, case-insensitive collision preflight, chunked `.merlin_part_*` cross-volume copy/move, `.merlin_trash` quarantine/restore/retention, leveled scan, `es_search()`, `FsOperator`.
+- `merlin/adapters/tools/{registry.json, executors.py}` — 20-tool JSON catalog + non-GUI async executors (`web.search`, `http.download`, `llm.summarize`, native CSV `xls.read/write`, `fs.*`, `es.search`, `notify`, lazy `pypdf`/`openpyxl`/`python-pptx`).
 
-### Operator CLI & External/Placeholder Layers
-- `merlin/clients/cli/` (`CLI-01..02`) — `params.py` (`parse_param_pairs`, `load_rows_file` `.csv`/`.json`, `merge_row_context`), `renderer.py` (`CliProgressRenderer`, ANSI-free flushed streaming `EventHook`), `app.py` (`main`, `prompt_for_task`, `run_dry_plan`, `submit_plan_to_kernel`, `load_run_plan_file`), `__main__.py`, `__init__.py`.
-- `merlin/memory/__init__.py` — Empty placeholder (Phase 2 `MEM-01`).
-- `clients/{dashboard,mobile}/.gitkeep` — Kept outside `merlin/` so future React/TS/Capacitor files don't pollute Python packaging.
-- `evals/{tasks,baselines,results}/.gitkeep`, `profiles/.gitkeep` — Ready for Phase 2-4.
-- `playbooks/` — Exists locally, **git-ignored** (never add `.gitkeep`).
+### Memory, CLI, Evals, Profiles & Client Placeholders
+- `merlin/memory/{__init__,migrations,store,resolution}.py` (`MEM-01..05`) — Tested up/down `schema_migrations`, `TargetMemoryStore` (temporal expire-not-delete), `ResolutionMetricsStore`, `ProfileMemoryStore` (CAPTCHA demotion), `TargetResolver` (`L0 -> L1 -> L2 -> L3 + G3 -> L0`).
+- `merlin/clients/cli/` (`CLI-01..05`, `POOL-09`) — `app.py`, `control.py` (`cli_control_signals`, `status`/`kill`/`resume`), `gates_prompt.py` (`G1–G5` terminal prompts), `reports.py` (`pool-stats`, `run-report`), `params.py`, `renderer.py`, `__main__.py`, `__init__.py`.
+- `merlin/evals/{__init__,schema,runner,metrics}.py` *(PR #23, `EVAL-01..04`)* — `TaskSpec` validator (`8/6/4/2`), `EvalResultStore` + `run_eval_suite()` (`live_eval` gate guard), `compute_eval_table()` + Markdown formatter.
+- `profiles/gm0_apps.yaml` — All 11 real GM-0 target profiles (`UIA-05`, `INV-5`).
+- `evals/tasks/*.json` *(PR #23, `EVAL-03`)* — 20 benchmark specs (`W1-01..04`, `W2-01..04`, `D1-01..06`, `H-01..04`, `DR-01..02`).
+- `clients/{dashboard,mobile}/.gitkeep` · `evals/{baselines,results}/.gitkeep` · `playbooks/` (git-ignored).
 
 ### Scripts & Tests
-- `scripts/smoke_test.py` (`BOOT-03`) — Verifies core imports, headless Chromium launch, UIA init, and `es.exe` (`--ci` skips live Everything IPC).
-- `scripts/pool_discover.py` — Free `GET /models` check + optional `--live-smoke` (`--provider`, `--model`).
-- `scripts/calibrate_tokens.py` — Dynamically selects top enabled non-mock `small`/`large` providers from `providers.yaml` and verifies `count_tokens()` vs live `prompt_tokens` delta (`±10%`).
-- `scripts/kernel_changelog.py` (`KRN-05` / `NFR-7`) — Counts commits touching `merlin/core/`.
-- `scripts/gm1_pilot_demo.py` (`GM-1`) — Live end-to-end Web + Desktop pilot, distillation, and 0-LLM replay runner writing `docs/evidence/GM1/gm1_pilot_capture.txt`.
-- `tests/fixtures/web/{simple_form.html, shadow_iframe.html}` — Offline deterministic web test fixtures.
-- `tests/unit/`: `test_boot_layout.py`, `test_pool_01.py`, `test_pool_02_04.py`, `test_pool_05_08.py`, `test_cmpt_01_02.py`, `test_inv5_kernel_blindness.py`, `test_dsl_01_04.py`, `test_dom_cdp.py`, `test_uia_act.py`, `test_ver_gate_aud.py`, `test_krn_02_05.py`, `test_pln_01_03.py`, `test_cli_01_02.py`, `test_dist_rply_pilot.py` (**90 total tests with contracts**).
-- `tests/contracts/`: `test_ct_pool.py`, `test_ct_cmpt.py`, `test_ct_dsl.py`, `test_ct_dom_cdp.py`, `test_ct_uia.py`, `test_ct_ver_gate_aud.py`, `test_ct_krn.py`, `test_ct_pln.py`, `test_ct_dist_rply.py`.
+- `scripts/`: `smoke_test.py`, `pool_discover.py`, `calibrate_tokens.py`, `kernel_changelog.py`, `gm1_pilot_demo.py`, `pool_burst_drill.py` (`POOL-10`), `cmpt_recall_report.py` *(PR #23)*, `eval_report.py` *(PR #23)*.
+- `tests/fixtures/`: `web/{simple_form,shadow_iframe,virtual_list,spa_async}.html` · `cmpt/*.json` *(PR #23, 10 fixtures)*.
+- `tests/unit/` + `tests/contracts/`: **`130` tests on `main` (`8d0b762`)** / **`134` tests with PR #23** (added `test_cli_03_05_live.py`, `test_aud_02_artifacts.py`, `test_uiaa_and_profiles.py`, `test_cli04_pool10_tools.py`, `test_ct_ocrv.py`, `test_ct_fsop.py`, `test_ct_mem.py`, `test_ct_block2f.py`, and `test_ct_cmpt03_eval.py` *[PR #23]*).
 
 ---
 
@@ -226,8 +250,8 @@
       [windows] footer: "Session expires in 12:41"
 
   Token counter calibration (`scripts/calibrate_tokens.py`): `groq-small` (`openai/gpt-oss-20b`) `est=751` vs `704` (`+6.7%`); `gemini-flash` (`gemini-3.5-flash-lite`) `est=751` vs `795` (`-5.5%`).
-- **Action DSL v1 (`Doc 1 §6.3`, `DSL_VERSION = 1`):**
-  15 verb families (`click`, `type`, `select`, `press`, `scroll`, `navigate`, `launch`, `read`, `wait_until`, `screenshot`, `ask_user`, `hitl_gate`, `fs` [`move`/`copy`/`delete`/`scan`], `done`, `fail`). Accepts JSON dict or call syntax; interpolates `$param`, `$row.*`, `$ref.*`; returns `ResultEnvelope(action_id, verb, success, output, error, latency_ms, artifacts)`.
+- **Action DSL v1 (`Doc 1 §6.3`, `DSL_VERSION = 1`, `DSL_FROZEN = True`):**
+  `V1_VERB_NAMES` stays frozen at exact 15 verbs; `ADDITIVE_VERB_NAMES` adds `scroll_into_view(n)` (`ADR-026`); `ScreenshotAction` accepts optional `region=(x,y,w,h)`. Returns `ResultEnvelope(action_id, verb, success, output, error, latency_ms, artifacts)`.
 - **Call Ledger (`llm_call_ledger`, SQLite WAL):**
   `id, ts_utc, request_id, provider, model, role, prompt_tokens, completion_tokens, total_tokens, latency_ms, status ('ok'|'error'), error_type, cost_usd CHECK (cost_usd = 0.0)`.
 
@@ -268,20 +292,28 @@
 14. `tests/unit/test_ct_*.py` accidentally placed under `unit/` twice -> all contract suites belong in `tests/contracts/`.
 15. `from scripts.kernel_changelog import ...` failed in pytest and broke mypy (`scripts/` has no `__init__.py`) -> test CLI scripts via `subprocess.run([sys.executable, ...])`.
 16. `run_dry_plan` read wrong SQLite DB (`dry.db` vs injected router's ledger DB) -> exposed `ModelRouter.ledger` property and filtered by `request_id.startswith(req_id)`.
+17. `cdp.py` `document.querySelector('[data-merlin-id]')` missed Shadow DOM/iframes and `page.locator()` couldn't click inside same-origin iframes -> recursive Shadow/iframe `_JS_HAS_STAMPS` probe + `page.frames` lookup in `_locate_element()`.
+18. Windows 11 Notepad persisted unsaved session tabs across `taskkill /F` (`*MERLIN_UIA_TEST - Notepad`) -> clear text via `ValuePattern.SetValue("")` before terminating test fixtures.
+19. PowerShell 5.1 stripped nested double quotes via `-Command` and stripped backtick inside `"IAsyncOperation`1"` -> moved OCR to checked-in `_win_ocr.ps1 -File` with single-quoted `'IAsyncOperation`1'` and `$null` guard.
+20. `gemini.py` typed request variable `parts` shadowed response-parsing `parts` -> renamed request variable to `msg_parts` (same pattern caught in `cli/app.py` `rep` vs `resume_report`).
+21. `KillSwitch.trigger("reason")` failed (`reason=` is keyword-only) and fuzz kill at final index `19/19` completed before next check -> pass `reason=` explicitly and bound mid-batch fuzz kills to `0..18`.
+22. Child Python script on Windows `cp1252` stdout emitted byte `0x97` for `—`, throwing `UnicodeDecodeError` in UTF-8 subprocess reader -> reconfigure `TextIOWrapper` `sys.stdout` to UTF-8 in `cmpt_recall_report.py` and `eval_report.py`.
 
 ---
 
 ## 10. Current Phase Status & Remaining Roadmap
 
-**Overall estimate: ~50% of total build complete** (Phase 0 = 100%; **Phase 1 / `GM-1` = 100%** via PR #14!).
+**Overall estimate: ~65–70% of total build complete** (Phase 0 = 100%; Phase 1 = 100%; **Phase 2 code = built through `PR #23`, pending PR #23 merge + live `GM-2` evidence capture**).
 
 ### Completed
-- [x] **Phase 0 (`GM-0` / `BOOT-01..12`)** — 100% merged (`PR #1`, `PR #2`).
-- [x] **Phase 1 (`GM-1` / `M1.1`–`M1.6`)** — 100% merged across `PR #3`–`#14`:
-  - `POOL-01..08`, `CMPT-01..02`, `DSL-01..05` (frozen `dsl-v1-freeze`), `DOM-01..03, 05`, `CDP-01`, `UIA-01..02`, `UIAA-01`, `VER-01..02`, `GATE-01`, `AUD-01, 03`, `KRN-01, 02, 04, 05`, `PLN-01..03`, `CLI-01..02` (+ `replay`), `DIST-01, 02, 05`, `RPLY-01`, live `GM-1` pilot capture (`docs/evidence/GM1/gm1_pilot_capture.txt`).
+- [x] **Phase 0 (`GM-0` / `BOOT-01..12`)** — merged (`PR #1–#2`).
+- [x] **Phase 1 (`GM-1` / `M1.1`–`M1.6`)** — merged (`PR #3–#14`, `dsl-v1-freeze` = `b84dc59`).
+- [x] **Phase 2 (`GM-2`) Blocks `2A–2F` (`PR #15–#22`)** — merged (`8d0b762`): `CLI-03..05`, `POOL-09..10`, `DOM-04`, `CDP-02..04`, `AUD-02`, `UIAA-02..04`, `UIA-05`, `OCRV-01..04`, `FSOP-01..06`, `MEM-01..05`, `VER-03..04`, `KRN-03`, `GATE-02..04/07`, `PLN-04..06`, `tools/executors.py`.
+- [ ] **Phase 2 (`GM-2`) Block `2G` & Gate Closeout:**
+  - Merge `PR #23` (`CMPT-03` + `EVAL-01..04` — CI running).
+  - Run live `POOL-10` burst drill (`--mode live`), `CMPT-03` recall export, wire live multi-body+tool+memory+escalation `EvalRunner` adapter, capture live `W1`/`W2`/`D1` 3-target demo + gate block/release + eval table v0 (`SR >= 40%`, `executable >= 80%`) in `docs/evidence/GM2/`, and refresh `docs/DECISIONS.md` Module Completion Certificates.
 
-### Remaining — Macro Phases 2-6
-- **Phase 2 (`GM-2` — Breadth & Gates):** `POOL-09, 10`, `CMPT-03`, `DOM-04`, `CDP-02..04`, `UIA-05` (app profiles), `UIAA-02..04` (`GetLastInputInfo` idle guard `INV-8`, `SendInput` + Urdu/Unicode ladder, keyboard accelerators), `OCRV-01..04` (`Windows.Media.Ocr` + Gemini vision + ADR), `FSOP-01..06` (cross-volume `copy->verify->delete`, collisions, `.merlin_trash`, leveled scan, reparse guard, `es.exe`), `VER-03..04`, `KRN-03` (checkpoint/resume), `GATE-02..04, 07` (`G1/G2/G3/G5` + `INV-4`), `AUD-02`, `PLN-04..06`, `MEM-01..05` (SQLite migrations + L0-L3 cascade), `CLI-03..05`, `EVAL-01..04` (20-task suite executable, `>=40%` first-run SR), plus `pdf.extract`/`web.search`/`llm.summarize` tool implementations.
+### Remaining — Macro Phases 3-6
 - **Phase 3 (`GM-3` — Amortization):** Hardened `DIST-02..04` (`INV-2` zero-literals CI gate), `RPLY-02..04` (`p50 <=150 ms`), `HEAL-01..06` (fingerprints, weighted matcher `>=0.9 / 0.6-0.9 / <0.6`, drift rig, false-positive hunt), `EVAL-05` (frozen regression bed PR gate).
 - **Phase 4 (`GM-4` — Measurement):** `BASE-01..03` (20x3 human baselines), `ABL-01..03` (Ablations A/B), `TAX-01..03` (failure taxonomy), `DOM-06`, `UIA-03, 04` (UIA events & latency tables), conditional `MEM-06` (`sqlite-vec`).
 - **Phase 5 (`GM-5` — Clients & External Bridge):** `GATE-06` (unified WS / remote sync transport), `DASH-01..06` (React dashboard + flight-recorder replay viewer + task submit), `MOB-01..03` or `MOB-P1/P2` PWA.
@@ -291,7 +323,7 @@
 
 ## 11. ADR Summary (`docs/DECISIONS.md`)
 
-`ADR-001`..`ADR-016` (see above) · `ADR-017` Hand-rolled `asyncio` + SQLite kernel (supersedes `ADR-005`) · `ADR-018` Append-only SHA-256 `audit_steps` chain + SQLite triggers (`INV-1`/`INV-6`) · `ADR-019` Win32 `RegisterHotKey` kill switch (`R7` AV-safe) · `ADR-020` Stdlib `graphlib` DAG validator + `PlannerEnvelope` · `ADR-021` Stdlib `argparse` + ANSI-free CLI renderer (`NFR-4`) · `ADR-022` `PlaybookV1` + SQLite `TrajectoryStore` + zero-LLM `ReplayExecutor` · `ADR-023` Action DSL v1 frozen (`DSL_FROZEN = True`, `dsl-v1-freeze`).
+`ADR-001`..`ADR-023` (Ph0–1) · `ADR-024` Terminal `asyncio.to_thread` gates & `dag_to_run_plan` · `ADR-025` `G4`/`GATE-05` deferred to Phase 6 · `ADR-026` Additive `scroll_into_view` + `AUD-02` `ArtifactStore` (`DAT-4`) · `ADR-027` Pure `ctypes` `IdleGuard`/`SendInput` + `profiles/` YAML · `ADR-028` PS 5.1 `Windows.Media.Ocr` + Gemini direct (`OCRV-04`) · `ADR-029` Safe cross-volume `fsops.py` (`R15`) · `ADR-030` Versioned SQLite memory & `L0–L3+G3` (`MEM-01..05`) · `ADR-031` Core batch (`VER-03/04`, `KRN-03`, `GATE`, `PLN-04..06`, `NFR-7` #3) · `ADR-032` `CLI-04` control table, `POOL-10` drill, lazy optional tool libs · `ADR-033` *[PR #23]* `CMPT-03` fixtures & honest `EVAL-01..04` labeling.
 
 ---
 
@@ -305,4 +337,13 @@
 - **2026-12-21 | PR #11 (`bd6d8f8`) | `KRN-01/02/04/05` | 75 passed |** Hand-rolled `asyncio` loop, Win32 `Ctrl+Alt+F12` kill switch, `NFR-7` changelog active in CI (`fetch-depth: 0`).
 - **2026-12-21 | PR #12 (`0ec0ace`) | `PLN-01..03` | 82 passed |** `registry.json` (20 tools), `graphlib` validator, grounded `large`-tier planner + `CT-PLN` (`M1.3` complete).
 - **2026-12-21 | PR #13 (`5ff84da`) | `CLI-01..02` | 86 passed |** Terminal client + live streaming renderer (`M1.4` UI ready).
-- **2026-12-21 | PR #14 | `DIST-01/02/05`, `RPLY-01`, `DSL-05`, `GM-1` | 90 passed |** **PHASE 1 (`GM-1`) COMPLETE:** live Web+Desktop pilot -> distill -> 0-LLM replay (`gm1_pilot_capture.txt`), Action DSL v1 frozen (`dsl-v1-freeze`). Next entry: **Phase 2 (`GM-2` — Breadth & Gates: `FSOP`, `OCRV`, `GATE-02..04/07`, `MEM`, `EVAL`)**.
+- **2026-12-21 | PR #14 (`b84dc59`) | `DIST-01/02/05`, `RPLY-01`, `DSL-05`, `GM-1` | 90 passed |** **PHASE 1 (`GM-1`) COMPLETE:** live Web+Desktop pilot -> distill -> 0-LLM replay (`gm1_pilot_capture.txt`), Action DSL v1 frozen (`dsl-v1-freeze`).
+- **2026-12-21 | PR #15 (`f515aba`) | `CLI-03/05`, `POOL-09`, `--live` | 95 passed |** Terminal `G1–G5` prompts, `pool-stats`/`run-report`, live DAG mode, `ADR-024/025` (`G4` -> Phase 6), Ph2 `core/` #1.
+- **2026-12-21 | PR #16 (`124bfd5`) | `DOM-04`, `CDP-02..04`, `AUD-02` | 102 passed |** Additive `scroll_into_view`, true virtualized list, 4 SPA `wait_until` modes, download capture, region screenshots, `ArtifactStore`, iframe actuation, Ph2 `core/` #2.
+- **2026-12-21 | PR #17 (`733b7b1`) | `UIAA-02..04`, `UIA-05` | 108 passed |** Guarded `SendInput` (`INV-8` `<=200 ms`), 3-rung Urdu/RTL text ladder, `press` accelerators, `profiles/gm0_apps.yaml` (11 apps), Notepad dirty-tab fix.
+- **2026-12-21 | PR #18 (`cea13a2`) | `OCRV-01..04` | 112 passed |** Native `Windows.Media.Ocr`, Gemini `inlineData`, `EgressAuditStore` (`INV-7`), `PerceptionEscalator` (`NFR-6`), `ADR-028`.
+- **2026-12-21 | PR #19 (`e56b54e`) | `FSOP-01..06` | 119 passed |** Verified `1.2 GB` cross-volume `D:<->C:` move + crash-injection, case-collision preflight, `.merlin_trash`, time-boxed scan, NTFS junction guard, `es.exe` `<1s`.
+- **2026-12-21 | PR #20 (`4064340`) | `MEM-01..05` | 122 passed |** Versioned SQLite migrations, temporal `target_memory`, `L0->L1->L2->L3+G3->L0` loop, metrics logger, CAPTCHA profile demotion.
+- **2026-12-21 | PR #21 (`1106ce9`) | `VER-03/04`, `KRN-03`, `GATE-02..04/07`, `PLN-04..06` | 127 passed |** Core batch (`NFR-7` Ph2 #3 of `<=4`): logged ladder, idempotent 20-kill resume, `G1/G2/G3/G5`, branch replan, parallel GUI-serialized scheduler.
+- **2026-12-21 | PR #22 (`8d0b762`) | `CLI-04`, `POOL-10`, `tools/` | 130 passed |** Cross-process `status`/`kill`/`resume`, 20-call burst drill script, 12 non-GUI `registry.json` tool executors.
+- **2026-12-22 | PR #23 ([PENDING MERGE]) | `CMPT-03`, `EVAL-01..04` | 134 passed (local; CI running) |** 10 recall fixtures, 20 validated benchmark specs, `EvalRunner` + `compute_eval_table()`, UTF-8 stdout fix. **Next:** Merge PR #23 -> run live `GM-2` evidence (`docs/evidence/GM2/`) -> close Phase 2 (`GM-2`) -> enter Phase 3 (`GM-3`).

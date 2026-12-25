@@ -1,0 +1,33 @@
+{
+  "w2": {
+    "todomvc_ok": false,
+    "todomvc_status": "COMPLETED",
+    "github_ok": true,
+    "github_elements": 58
+  },
+  "d1": {
+    "mem_first_layer": "L3",
+    "mem_second_layer": "L0",
+    "g2_approved": [
+      1
+    ],
+    "g2_held_per_item": [
+      0
+    ],
+    "desktop_ok": true,
+    "cursor_immobile": true
+  },
+  "ocr_g5": {
+    "ocr_tier": "ocr",
+    "ocr_ok": true,
+    "egress_rows": 0,
+    "egress_missing_reason": 0,
+    "tier3_rate": 0.0,
+    "nfr6_ok": true,
+    "g5_answer_len": 3
+  },
+  "inv1_ungated_irreversible": 0,
+  "inv3_cost_usd": 0.0,
+  "inv6_all_valid": true,
+  "pool_calls_total": 2
+}
