@@ -33,6 +33,7 @@ from merlin.core.loop import CheckpointStore, KernelLoop, RunPlan, RunReport
 from merlin.core.planning import (
     BlockedPlan,
     DagPlan,
+    PlanValidationError,
     ToolRegistry,
     load_tool_registry,
     plan_task,
@@ -285,11 +286,32 @@ async def run_live_task(
         effective_task = f"{task_text} (Clarification: {clarified})" if clarified else task_text
 
         renderer.render_task_header(effective_task)
-        planned = await plan_task(
-            active_router, active_registry, effective_task, request_id=req_id
-        )
+        try:
+            planned = await plan_task(
+                active_router, active_registry, effective_task, request_id=req_id
+            )
+        except PlanValidationError as exc:
+            audit.finish_run(
+                run_id=run_id,
+                status="FAILED",
+                report_json=json.dumps({"error": str(exc)}),
+            )
+            renderer._write(f"PLAN VALIDATION FAILED: {exc}")
+            return 1
         renderer.render_plan(planned)
         if isinstance(planned, BlockedPlan):
+            for entry in active_router.ledger.list_entries():
+                if entry.request_id.startswith(req_id):
+                    audit.record_llm_call(
+                        run_id=run_id,
+                        step_index=0,
+                        request_id=entry.request_id,
+                        provider=entry.provider,
+                        model=entry.model,
+                        role=entry.role,
+                        total_tokens=entry.total_tokens,
+                        latency_ms=entry.latency_ms,
+                    )
             audit.finish_run(
                 run_id=run_id,
                 status="BLOCKED",
@@ -315,6 +337,7 @@ async def run_live_task(
             checkpoint_store=checkpoints,
             kill_switch=kill_switch,
             run_id=run_id,
+            pre_run_request_ids=(req_id,),
             on_event=renderer.handle_event,
         )
     except BaseException as exc:

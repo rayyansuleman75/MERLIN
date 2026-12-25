@@ -54,9 +54,11 @@ from merlin.core.dsl import (
 )
 from merlin.core.gates import EvidencePack, GateQueue, GateRequest
 from merlin.core.kill_switch import KillSwitch
-from merlin.core.loop import CheckpointStore, EventHook, PlanStep, RunPlan, RunStatus
+from merlin.core.loop import CheckpointStore, EventHook, KernelState, PlanStep, RunPlan, RunStatus
 from merlin.core.planning import DagNode, DagPlan, ToolRegistry, topological_order
 from merlin.core.verify import (
+    DEFAULT_POLL_INTERVAL_S,
+    DEFAULT_POLL_TIMEOUT_S,
     ObservationContext,
     ObservedElement,
     UrlContainsSpec,
@@ -85,6 +87,7 @@ LIVE_TOOL_NAMES: frozenset[str] = frozenset(
 
 _SCROLL_DIRS: frozenset[str] = frozenset({"up", "down", "left", "right"})
 _REF_TOKEN_RE = re.compile(r"\$([a-zA-Z_][a-zA-Z0-9_]*)((?:\.[a-zA-Z0-9_]+)*)")
+_SELECTOR_ID_RE = re.compile(r'^(?:uia:id=|\[data-merlin-id=")(\d+)(?:"\])?$')
 
 
 class ProfileLookup(Protocol):
@@ -270,6 +273,27 @@ class MultiBodyRuntime:
     def desktop_manager(self) -> UiaDesktopManager:
         return self._uia
 
+    @property
+    def router(self) -> ModelRouter | None:
+        return self._router
+
+    async def capture_gate_screenshot(
+        self,
+        run_id: str,
+        step_index: int,
+        gate_kind: GateKind,
+    ) -> str | None:
+        """Capture and archive a run-scoped gate evidence screenshot (FR-AUD-02)."""
+        if self._active_body != "web":
+            return None
+        path = self._artifact_store.allocate_screenshot_path(
+            run_id=run_id,
+            label=f"gate_s{step_index}_{gate_kind}",
+            kind="gate",
+        )
+        await self._pw.capture_screenshot(path)
+        return str(path)
+
     async def _tool_browser_back(self, _args: dict[str, Any]) -> dict[str, Any]:
         self._active_body = "web"
         return await self._web.go_back()
@@ -413,7 +437,16 @@ class MultiBodyRuntime:
             max_tokens=512,
         )
         raw, _ = await chat_json(self._router, req)
-        return parse_action(raw)
+        action = parse_action(raw)
+        action_n = getattr(action, "n", None)
+        if isinstance(action_n, int) and action_n in rendered.element_map:
+            hint = rendered.element_map[action_n].selector_hint or ""
+            match = _SELECTOR_ID_RE.match(hint)
+            if match is not None:
+                real_n = int(match.group(1))
+                if real_n != action_n:
+                    action = action.model_copy(update={"n": real_n})
+        return action
 
     async def execute_tool(
         self,
@@ -452,14 +485,20 @@ class MultiBodyRuntime:
             )
 
     def _record_last_value(self, action: Action, res: ResultEnvelope) -> None:
+        """Store ONLY real read-back values from adapters — never echo action.text (FS-9)."""
         if not res.success:
+            if isinstance(action, (TypeAction, ReadAction)):
+                self._last_read_value = None
             return
         if isinstance(action, TypeAction):
-            self._last_read_value = action.text
+            if isinstance(res.output, dict) and "read_back_value" in res.output:
+                rb = res.output["read_back_value"]
+                self._last_read_value = str(rb) if rb is not None else None
+            else:
+                self._last_read_value = None
         elif isinstance(action, ReadAction) and isinstance(res.output, dict):
             val = res.output.get("value")
-            if val is not None:
-                self._last_read_value = str(val)
+            self._last_read_value = str(val) if val is not None else None
 
     async def act(self, action: Action, step_index: int) -> ResultEnvelope:
         """Dispatch Action DSL verb to Web, Desktop, or FSOP dispatcher."""
@@ -513,13 +552,17 @@ class MultiBodyRuntime:
                 )
             res = await self._desktop_dispatcher.execute(action, action_id=act_id)
             if res.success:
-                for _ in range(15):
+                for attempt in range(15):
                     try:
                         win = self._uia.find_window(stem)
-                        self._uia.observe_window(win)
-                        break
+                        state = self._uia.observe_window(win)
+                        if any("ValuePattern" in e.patterns for e in state.elements) or (
+                            attempt >= 10 and state.elements
+                        ):
+                            break
                     except RuntimeError:
-                        await asyncio.sleep(0.25)
+                        pass
+                    await asyncio.sleep(0.25)
             return res
 
         dispatcher = (
@@ -647,19 +690,56 @@ def _build_action_for_node(
         return (PressAction(key=str(resolved_args["key"])), None)
     if node.tool == "uia.focus":
         return (LaunchAction(app=str(resolved_args["window_title"])), None)
-    if node.tool.startswith("fs."):
-        sub_op = node.tool.split(".", 1)[1]
+    if node.tool == "fs.delete":
+        # fs.move/fs.copy/fs.scan route via execute_tool to preserve collision & time_box_s.
         return (
             FsAction(
-                op=sub_op,  # type: ignore[arg-type]
-                src=str(resolved_args["src"]) if "src" in resolved_args else None,
-                dst=str(resolved_args["dst"]) if "dst" in resolved_args else None,
+                op="delete",
                 path=str(resolved_args["path"]) if "path" in resolved_args else None,
-                max_depth=int(resolved_args.get("max_depth", 2)),
             ),
             None,
         )
     return (None, None)
+
+
+def _verify_live_step(
+    node: DagNode,
+    action_obj: Action | None,
+    result: ResultEnvelope,
+) -> VerificationResult:
+    """Honest non-polled verification (FR-VER-01): catches empty search & read-back drift."""
+    if node.tool == "web.search" and isinstance(result.output, list) and len(result.output) == 0:
+        return VerificationResult(
+            passed=False,
+            kind="search_non_empty",
+            reason="web.search returned 0 results",
+        )
+    if isinstance(action_obj, TypeAction):
+        if isinstance(result.output, dict) and result.output.get("read_back_matched") is True:
+            return VerificationResult(
+                passed=True,
+                kind="value_read_back",
+                reason="field read-back matched typed text",
+            )
+        actual = (
+            result.output.get("read_back_value") if isinstance(result.output, dict) else None
+        )
+        return VerificationResult(
+            passed=False,
+            kind="value_read_back",
+            reason=f"field read-back mismatch or unavailable: got {actual!r}",
+        )
+    if action_obj is not None:
+        return VerificationResult(
+            passed=True,
+            kind="action_result",
+            reason="action executed (no typed postcondition attached)",
+        )
+    return VerificationResult(
+        passed=True,
+        kind="tool_result",
+        reason="tool executed successfully",
+    )
 
 
 async def execute_live_dag(
@@ -673,8 +753,9 @@ async def execute_live_dag(
     kill_switch: KillSwitch,
     run_id: str,
     on_event: EventHook | None = None,
-    poll_interval_s: float = 0.2,
-    poll_timeout_s: float = 8.0,
+    pre_run_request_ids: tuple[str, ...] = (),
+    poll_interval_s: float = DEFAULT_POLL_INTERVAL_S,
+    poll_timeout_s: float = DEFAULT_POLL_TIMEOUT_S,
 ) -> LiveDagReport:
     """Execute a full mixed GUI + non-GUI DagPlan preserving $outputs and INV-1/INV-6."""
     t0 = time.perf_counter()
@@ -682,13 +763,54 @@ async def execute_live_dag(
     runtime.set_run_id(run_id)
     try:
         audit_store.get_run_record(run_id)
-        with audit_store._session() as conn:
-            conn.execute(
-                "UPDATE audit_runs SET task_text = ?, plan_json = ? WHERE run_id = ?",
-                (dag.task, dag.model_dump_json(), run_id),
-            )
+        audit_store.update_run_plan(
+            run_id=run_id,
+            task_text=dag.task,
+            plan_json=dag.model_dump_json(),
+        )
     except KeyError:
         audit_store.start_run(run_id=run_id, task_text=dag.task, plan_json=dag.model_dump_json())
+
+    run_cost_usd = 0.0
+    ledger_offset = 0
+    active_router = runtime.router
+    if active_router is not None:
+        existing_entries = active_router.ledger.list_entries()
+        ledger_offset = len(existing_entries)
+        if pre_run_request_ids:
+            for entry in existing_entries:
+                if any(entry.request_id.startswith(p) for p in pre_run_request_ids):
+                    audit_store.record_llm_call(
+                        run_id=run_id,
+                        step_index=0,
+                        request_id=entry.request_id,
+                        provider=entry.provider,
+                        model=entry.model,
+                        role=entry.role,
+                        total_tokens=entry.total_tokens,
+                        latency_ms=entry.latency_ms,
+                    )
+                    run_cost_usd += entry.cost_usd
+
+    def _mirror_new_llm_calls(step_index: int) -> None:
+        nonlocal ledger_offset, run_cost_usd
+        if active_router is None:
+            return
+        entries = active_router.ledger.list_entries()
+        new_entries = entries[ledger_offset:]
+        ledger_offset = len(entries)
+        for entry in new_entries:
+            audit_store.record_llm_call(
+                run_id=run_id,
+                step_index=step_index,
+                request_id=entry.request_id,
+                provider=entry.provider,
+                model=entry.model,
+                role=entry.role,
+                total_tokens=entry.total_tokens,
+                latency_ms=entry.latency_ms,
+            )
+            run_cost_usd += entry.cost_usd
 
     outputs: dict[str, Any] = {}
     completed: list[int] = []
@@ -700,14 +822,15 @@ async def execute_live_dag(
             on_event(ev_type, payload)
 
     def _finish_report(status: RunStatus, reason: str) -> LiveDagReport:
+        _mirror_new_llm_calls(step_index=max(0, len(completed)))
+        ckpt_state: KernelState = "REPORTING" if status == "COMPLETED" else "HALTED"
         checkpoint_store.save(
             run_id=run_id,
             last_verified_step_index=last_verified,
             completed_steps=tuple(completed),
-            state="HALTED" if status == "HALTED" else "REPORTING",
+            state=ckpt_state,
             reason=reason,
         )
-        cost_usd = runtime._router.ledger.total_cost_usd() if runtime._router else 0.0
         inv1 = audit_store.count_ungated_irreversible()
         inv6 = audit_store.verify_run_integrity(run_id).valid
         rep = LiveDagReport(
@@ -720,7 +843,7 @@ async def execute_live_dag(
             duration_ms=round((time.perf_counter() - t0) * 1000.0, 2),
             inv1_violations=inv1,
             inv6_valid=inv6,
-            cost_usd=cost_usd,
+            cost_usd=round(run_cost_usd, 6),
         )
         audit_store.finish_run(run_id=run_id, status=status, report_json=rep.model_dump_json())
         _emit("run_finished", {"run_id": run_id, "status": status})
@@ -732,7 +855,7 @@ async def execute_live_dag(
 
         spec = registry.get(node.tool)
         resolved_args = {k: _resolve_live_arg(v, outputs) for k, v in node.args.items()}
-        is_gui_or_fs = node.tool in LIVE_TOOL_NAMES or node.tool.startswith("fs.")
+        is_gui_or_fs = node.tool in LIVE_TOOL_NAMES or node.tool == "fs.delete"
 
         compact_text = f"[TOOL] {node.tool}"
         action_obj: Action | None = None
@@ -740,7 +863,7 @@ async def execute_live_dag(
         intended_json = json.dumps({"tool": node.tool, "args": resolved_args}, sort_keys=True)
 
         if is_gui_or_fs:
-            if not node.tool.startswith("fs."):
+            if node.tool != "fs.delete":
                 raw_state = await runtime.perceive()
                 rendered = render_compact_state(raw_state)
                 compact_text = rendered.text
@@ -770,6 +893,7 @@ async def execute_live_dag(
         if spec.irreversible or spec.default_gate is not None:
             gate_kind: GateKind = spec.default_gate or "G1"
             gate_id = f"{run_id}-s{idx}-{gate_kind}"
+            shot_path = await runtime.capture_gate_screenshot(run_id, idx, gate_kind)
             gate_queue.open_gate(
                 GateRequest(
                     gate_id=gate_id,
@@ -779,6 +903,7 @@ async def execute_live_dag(
                     evidence=EvidencePack(
                         compact_state=compact_text,
                         intended_action=intended_json,
+                        screenshot_path=shot_path,
                         diff_summary=node.description or node.tool,
                         reason=f"Required gate before {node.tool}",
                     ),
@@ -788,11 +913,13 @@ async def execute_live_dag(
             decision = await gate_queue.wait_for_decision(gate_id)
             if decision.outcome == "abort":
                 return _finish_report("ABORTED", f"Operator aborted gate {gate_id}")
-            if (
-                is_gui_or_fs
-                and decision.outcome == "edit"
-                and decision.edited_action is not None
-            ):
+            if decision.outcome == "edit" and decision.edited_action is not None:
+                if not is_gui_or_fs:
+                    return _finish_report(
+                        "FAILED",
+                        f"Gate {gate_id} returned edit for non-GUI tool {node.tool!r}; "
+                        "refusing to run unedited action.",
+                    )
                 action_obj = parse_action(decision.edited_action)
                 intended_json = action_obj.model_dump_json()
 
@@ -800,6 +927,8 @@ async def execute_live_dag(
             result = await runtime.act(action_obj, idx)
         else:
             result = await runtime.execute_tool(node.tool, resolved_args, step_index=idx)
+
+        _mirror_new_llm_calls(step_index=idx)
 
         if not result.success:
             verify_res = VerificationResult(
@@ -815,11 +944,7 @@ async def execute_live_dag(
                 timeout_s=poll_timeout_s,
             )
         else:
-            verify_res = VerificationResult(
-                passed=True,
-                kind="tool_result",
-                reason="execution succeeded",
-            )
+            verify_res = _verify_live_step(node, action_obj, result)
 
         audit_store.append_step(
             run_id=run_id,

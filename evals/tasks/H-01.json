@@ -23,18 +23,29 @@
     },
     {
       "step_index": 1,
+      "description": "Extract W1 page text",
+      "tool": "browser.extract",
+      "args": {
+        "max_chars": 2000
+      },
+      "irreversible": false,
+      "gate_kind": null,
+      "expect_kind": null
+    },
+    {
+      "step_index": 2,
       "description": "Write CSV",
       "tool": "xls.write",
       "args": {
         "file_path": "$row.out_csv",
-        "rows": []
+        "rows": "$row.rows"
       },
       "irreversible": false,
       "gate_kind": null,
       "expect_kind": "file_exists"
     },
     {
-      "step_index": 2,
+      "step_index": 3,
       "description": "Focus Notepad",
       "tool": "uia.focus",
       "args": {
@@ -45,7 +56,7 @@
       "expect_kind": null
     },
     {
-      "step_index": 3,
+      "step_index": 4,
       "description": "Write summary",
       "tool": "uia.type",
       "args": {

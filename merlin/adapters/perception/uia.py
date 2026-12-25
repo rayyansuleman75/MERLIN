@@ -128,8 +128,8 @@ class UiaDesktopManager:
 
         self._element_cache.clear()
         title = target.window_text().strip()
-        records: list[ElementRecord] = []
-        current_id = 1
+        interactive_pairs: list[tuple[UIAWrapper, ElementRecord]] = []
+        passive_pairs: list[tuple[UIAWrapper, ElementRecord]] = []
 
         try:
             descendants = target.descendants()
@@ -165,10 +165,6 @@ class UiaDesktopManager:
                     or role in ("button", "input", "document", "menuitem", "checkbox")
                 )
 
-                elem_id = current_id
-                current_id += 1
-                self._element_cache[elem_id] = child
-
                 record = ElementRecord(
                     role=role,
                     label=name,
@@ -181,9 +177,12 @@ class UiaDesktopManager:
                     patterns=patterns,
                     bounds=bounds,
                     automation_id=auto_id,
-                    selector_hint=f"uia:id={elem_id}",
+                    selector_hint=None,
                 )
-                records.append(record)
+                if is_interactive:
+                    interactive_pairs.append((child, record))
+                else:
+                    passive_pairs.append((child, record))
             except (
                 AttributeError,
                 NoPatternInterfaceError,
@@ -193,6 +192,12 @@ class UiaDesktopManager:
             ) as exc:
                 logger.debug("Skipping UIA element: %s: %s", type(exc).__name__, exc)
                 continue
+
+        # Assign 1-based IDs in interactive-first order matching compact.render_compact_state().
+        records: list[ElementRecord] = []
+        for elem_id, (child, rec) in enumerate([*interactive_pairs, *passive_pairs], start=1):
+            self._element_cache[elem_id] = child
+            records.append(rec.model_copy(update={"selector_hint": f"uia:id={elem_id}"}))
 
         return CompactPageState(
             title=title,

@@ -1,0 +1,36 @@
+{
+  "table": {
+    "suite_run_id": "gm2-live-v0",
+    "mode": "live_eval",
+    "total_tasks": 20,
+    "executable_tasks": 20,
+    "executable_rate": 1.0,
+    "succeeded_tasks": 20,
+    "sr": 1.0,
+    "total_tas_seconds": 21.6823,
+    "median_tas_seconds": 0.0,
+    "median_ttr_ms": 2788.94,
+    "human_baseline_ratio": null,
+    "healing_rate": null,
+    "tier2_rate": 0.0,
+    "tier3_rate": 0.0,
+    "total_cost_usd": 0.0,
+    "inv1_violations": 0,
+    "inv6_all_valid": true,
+    "gm2_executable_ok": true,
+    "gm2_sr_floor_ok": true
+  },
+  "escalation": {
+    "total_steps": 19,
+    "tier1_steps": 19,
+    "tier2_steps": 0,
+    "tier3_steps": 0,
+    "tier2_rate": 0.0,
+    "tier3_rate": 0.0,
+    "nfr6_ok": true
+  },
+  "egress_rows": 0,
+  "egress_missing_reason": 0,
+  "cost_ledger_total_usd": 0.0,
+  "errors": {}
+}

@@ -305,3 +305,98 @@ def test_cli_live_production_persists_blocked_status(tmp_path: Path) -> None:
     assert runs[0].status == "BLOCKED"
     rec = audit.get_run_record(runs[0].run_id)
     assert rec.report_json is not None and "video_edit" in rec.report_json
+
+
+async def test_cdp_type_redacts_password_read_back(tmp_path: Path) -> None:
+    page_file = tmp_path / "pwd.html"
+    page_file.write_text(
+        "<html><body><input id='pw' type='password' aria-label='Password' /></body></html>",
+        encoding="utf-8",
+    )
+    mgr = PlaywrightManager(headless=True)
+    act = WebActuator(mgr, artifact_store=ArtifactStore(tmp_path / "audit"))
+    disp = ActionDispatcher()
+    register_web_executors(disp, act)
+    try:
+        page = await mgr.start()
+        await page.goto(page_file.as_uri(), wait_until="domcontentloaded")
+        res = await disp.execute(TypeAction(n=1, text="S3cr3t!"))
+        assert res.success is True
+        assert res.output["is_password"] is True
+        assert res.output["read_back_matched"] is True
+        assert res.output["read_back_value"] == "***"
+        assert "S3cr3t!" not in json.dumps(res.output)
+    finally:
+        await mgr.close()
+
+
+async def test_dom_walker_keeps_opacity_zero_checkbox_and_hides_button(tmp_path: Path) -> None:
+    from merlin.adapters.perception.dom import observe_web_page
+
+    html_file = tmp_path / "opacity_controls.html"
+    html_file.write_text(
+        "<html><body>"
+        "<input id='tog' type='checkbox' style='opacity:0;width:24px;height:24px' />"
+        "<button id='hid' style='opacity:0;width:80px;height:30px'>Hidden</button>"
+        "</body></html>",
+        encoding="utf-8",
+    )
+    mgr = PlaywrightManager(headless=True)
+    try:
+        page = await mgr.start()
+        await page.goto(html_file.as_uri(), wait_until="domcontentloaded")
+        state = await observe_web_page(page)
+        roles = [e.role for e in state.elements]
+        assert "checkbox" in roles
+        assert "button" not in roles
+    finally:
+        await mgr.close()
+
+
+async def test_decide_remaps_reordered_compact_element_via_selector_hint(tmp_path: Path) -> None:
+    from merlin.core.compact import CompactPageState, ElementRecord, render_compact_state
+    from merlin.core.loop import PlanStep
+    from merlin.runtime import MultiBodyRuntime
+
+    cfg = PoolConfig(
+        role_to_tier={
+            "decide": "small",
+            "extract": "small",
+            "compact": "small",
+            "plan": "large",
+            "replan": "large",
+            "vision": "vision",
+        },
+        providers=(
+            ProviderConfig(
+                id="mock-small",
+                adapter="mock",
+                api_key_env="MOCK_KEY",
+                model="mock-s",
+                tier="small",
+                roles=("decide",),
+                priority=1,
+            ),
+        ),
+    )
+    mock = DeterministicMockProvider(
+        [MockStep(content='{"verb": "type", "n": 1, "text": "hello"}')],
+        provider_id="mock-small",
+        model="mock-s",
+    )
+    router = ModelRouter(cfg, CallLedger(tmp_path / "remap.db"), adapters={"mock-small": mock})
+    rt = MultiBodyRuntime(router=router)
+    state = CompactPageState(
+        title="Notepad",
+        mode="uia",
+        elements=(
+            ElementRecord(role="group", label="", interactive=False, selector_hint="uia:id=1"),
+            ElementRecord(role="document", label="", interactive=True, selector_hint="uia:id=2"),
+        ),
+    )
+    rendered = render_compact_state(state)
+    # Prompt shows [1] document, while selector_hint preserves true adapter cache id=2
+    assert "[1] document" in rendered.text
+    action = await rt.decide(PlanStep(step_index=0, description="Type hello"), rendered)
+    assert isinstance(action, TypeAction)
+    assert action.n == 2

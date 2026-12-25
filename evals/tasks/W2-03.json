@@ -23,7 +23,7 @@
     },
     {
       "step_index": 1,
-      "description": "Add todo",
+      "description": "Add todo item and press Enter",
       "tool": "browser.type",
       "args": {
         "n": 1,
@@ -31,7 +31,7 @@
       },
       "irreversible": false,
       "gate_kind": null,
-      "expect_kind": "element_state"
+      "expect_kind": "value_matches"
     }
   ]
 }

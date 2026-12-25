@@ -70,14 +70,14 @@ class OpenAICompatAdapter:
         *,
         api_key: str | None = None,
         client: httpx.AsyncClient | None = None,
-        timeout_s: float = 30.0,
+        timeout_s: float | None = None,
     ) -> None:
         if config.adapter != "openai_compat" or not config.base_url:
             raise ValueError(f"Invalid openai_compat config for {config.id!r}")
         self._config = config
         self._api_key = api_key if api_key is not None else os.environ.get(config.api_key_env, "")
         self._client = client
-        self._timeout_s = timeout_s
+        self._timeout_s = config.timeout_s if timeout_s is None else timeout_s
         self._endpoint = f"{config.base_url.rstrip('/')}/chat/completions"
 
     @property
@@ -98,8 +98,11 @@ class OpenAICompatAdapter:
             "messages": [{"role": m.role, "content": m.content} for m in request.messages],
             "temperature": request.temperature,
         }
-        if request.max_tokens is not None:
-            payload["max_tokens"] = request.max_tokens
+        effective_max_tokens = request.max_tokens
+        if effective_max_tokens is not None and self._config.max_output_tokens is not None:
+            effective_max_tokens = min(effective_max_tokens, self._config.max_output_tokens)
+        if effective_max_tokens is not None:
+            payload["max_tokens"] = effective_max_tokens
         if request.json_mode and self._config.supports_json_mode:
             payload["response_format"] = {"type": "json_object"}
 
@@ -117,7 +120,7 @@ class OpenAICompatAdapter:
             else:
                 async with httpx.AsyncClient(
                     timeout=self._timeout_s,
-                    transport=httpx.AsyncHTTPTransport(retries=2),
+                    transport=httpx.AsyncHTTPTransport(retries=self._config.http_retries),
                 ) as client:
                     response = await client.post(self._endpoint, json=payload, headers=headers)
         except (httpx.TimeoutException, httpx.TransportError) as exc:

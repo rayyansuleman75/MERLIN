@@ -151,6 +151,9 @@ class ProviderConfig(BaseModel):
     enabled: bool = True
     supports_json_mode: bool = True
     supports_vision: bool = False
+    max_output_tokens: int | None = Field(default=None, gt=0)
+    timeout_s: float = Field(default=30.0, gt=0.0)
+    http_retries: int = Field(default=2, ge=0, le=5)
     limits: RateLimits = Field(default_factory=RateLimits)
 
     @model_validator(mode="after")

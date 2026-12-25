@@ -27,10 +27,10 @@
     },
     {
       "step_index": 1,
-      "description": "Summarize",
+      "description": "Summarize search results",
       "tool": "llm.summarize",
       "args": {
-        "text": "$row.query"
+        "text": "$search_results"
       },
       "irreversible": false,
       "gate_kind": null,
@@ -42,7 +42,7 @@
       "tool": "xls.write",
       "args": {
         "file_path": "$row.out_csv",
-        "rows": []
+        "rows": "$row.rows"
       },
       "irreversible": false,
       "gate_kind": null,

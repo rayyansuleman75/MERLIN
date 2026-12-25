@@ -232,11 +232,17 @@ async def run_eval_suite(
     suite_run_id: str,
     mode: EvalMode = "harness_smoke",
     adapter_factory: RunnerAdapterFactory | None = None,
+    plan_builder: Callable[[TaskSpec], RunPlan] | None = None,
     auto_approve_harness_gates: bool = False,
 ) -> list[TaskEvalRow]:
     """Execute TaskSpecs via KernelLoop and persist verified metric rows."""
     if mode == "live_eval" and auto_approve_harness_gates:
         raise ValueError("auto_approve_harness_gates is forbidden in live_eval mode (INV-1)")
+    if mode == "live_eval" and (adapter_factory is None or plan_builder is None):
+        raise ValueError(
+            "live_eval mode requires explicit adapter_factory and plan_builder "
+            "(refusing harness fallback / ClickAction(n=1))"
+        )
     factory = adapter_factory if adapter_factory is not None else _default_harness_factory
     store = EvalResultStore(db_path)
     audit = AuditStore(db_path)
@@ -261,19 +267,23 @@ async def run_eval_suite(
     for spec in specs:
         run_id = f"{suite_run_id}-{spec.id}"
         kill = KillSwitch()
-        plan = RunPlan(
-            plan_id=spec.id,
-            task_text=spec.goal,
-            steps=tuple(
-                PlanStep(
-                    step_index=s.step_index,
-                    description=s.description,
-                    action=ClickAction(n=1),
-                    irreversible=s.irreversible,
-                    gate_kind=s.gate_kind,
-                )
-                for s in spec.steps
-            ),
+        plan = (
+            plan_builder(spec)
+            if plan_builder is not None
+            else RunPlan(
+                plan_id=spec.id,
+                task_text=spec.goal,
+                steps=tuple(
+                    PlanStep(
+                        step_index=s.step_index,
+                        description=s.description,
+                        action=ClickAction(n=1),
+                        irreversible=s.irreversible,
+                        gate_kind=s.gate_kind,
+                    )
+                    for s in spec.steps
+                ),
+            )
         )
         loop = factory(spec, audit, gates, ckpts, kill)
 

@@ -26,7 +26,13 @@ _JS_WALKER_SCRIPT = """
   function isVisible(el) {
     if (!el || el.nodeType !== Node.ELEMENT_NODE) return false;
     const style = window.getComputedStyle(el);
-    if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') {
+    if (style.display === 'none' || style.visibility === 'hidden') {
+      return false;
+    }
+    const inputType = (el.getAttribute('type') || '').toLowerCase();
+    const isStyledToggle =
+      el.tagName === 'INPUT' && (inputType === 'checkbox' || inputType === 'radio');
+    if (style.opacity === '0' && !isStyledToggle) {
       return false;
     }
     const rect = el.getBoundingClientRect();

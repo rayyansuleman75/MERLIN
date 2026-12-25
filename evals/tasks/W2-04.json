@@ -25,7 +25,19 @@
     },
     {
       "step_index": 1,
-      "description": "Toggle complete",
+      "description": "Create todo item and press Enter",
+      "tool": "browser.type",
+      "args": {
+        "n": 1,
+        "text": "$row.item"
+      },
+      "irreversible": false,
+      "gate_kind": null,
+      "expect_kind": "value_matches"
+    },
+    {
+      "step_index": 2,
+      "description": "Toggle todo item complete",
       "tool": "browser.click",
       "args": {
         "n": 2
@@ -35,15 +47,15 @@
       "expect_kind": "element_state"
     },
     {
-      "step_index": 2,
-      "description": "Delete item",
+      "step_index": 3,
+      "description": "Delete todo item (G1 gated)",
       "tool": "browser.submit",
       "args": {
         "n": 3
       },
       "irreversible": true,
       "gate_kind": "G1",
-      "expect_kind": null
+      "expect_kind": "element_state"
     }
   ]
 }

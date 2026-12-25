@@ -27,7 +27,7 @@
     },
     {
       "step_index": 1,
-      "description": "Type into drifted input",
+      "description": "Type into drifted input and press Enter",
       "tool": "browser.type",
       "args": {
         "n": 1,

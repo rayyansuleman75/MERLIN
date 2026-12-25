@@ -371,6 +371,16 @@ class AuditStore:
                 (run_id, task_text, plan_json, status, ts_utc),
             )
 
+    def update_run_plan(self, *, run_id: str, task_text: str, plan_json: str) -> None:
+        """Update task_text and plan_json on an already-started run record."""
+        with self._session() as conn:
+            cur = conn.execute(
+                "UPDATE audit_runs SET task_text = ?, plan_json = ? WHERE run_id = ?",
+                (task_text, plan_json, run_id),
+            )
+            if cur.rowcount == 0:
+                raise KeyError(f"Unknown run_id: {run_id!r}")
+
     def finish_run(self, *, run_id: str, status: str, report_json: str) -> None:
         ts_utc = datetime.now(UTC).isoformat()
         with self._session() as conn:

@@ -23,7 +23,7 @@
     },
     {
       "step_index": 1,
-      "description": "Select option",
+      "description": "Select Option 2 from dropdown",
       "tool": "browser.click",
       "args": {
         "n": 1

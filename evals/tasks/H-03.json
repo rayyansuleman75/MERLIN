@@ -28,7 +28,7 @@
       "tool": "xls.write",
       "args": {
         "file_path": "$row.csv_src",
-        "rows": []
+        "rows": "$row.rows"
       },
       "irreversible": false,
       "gate_kind": null,

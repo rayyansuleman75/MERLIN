@@ -205,7 +205,18 @@ def validate_dag(
         # Output $ref resolution (must be produced by a strict ancestor unless in known_params)
         if not has_cycle:
             valid_ancestors = _ancestors(node.id, deps_map)
+            ancestor_outputs = {
+                out_name for out_name, prod_id in output_producers.items()
+                if prod_id in valid_ancestors
+            }
             for arg_name, arg_val in node.args.items():
+                if isinstance(arg_val, str) and arg_val.strip() in ancestor_outputs:
+                    bare = arg_val.strip()
+                    errors.append(
+                        f"Node {node.id!r} ({node.tool}) param {arg_name!r} passed literal "
+                        f"{bare!r} matching ancestor output {bare!r}; use '${bare}' instead"
+                    )
+                    continue
                 for root in _extract_ref_roots(arg_val):
                     if root in known_params:
                         continue
