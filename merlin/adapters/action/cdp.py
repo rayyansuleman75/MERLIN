@@ -26,8 +26,10 @@ from merlin.core.dsl import (
     DoneAction,
     FailAction,
     NavigateAction,
+    PressAction,
     ReadAction,
     ScreenshotAction,
+    ScrollAction,
     ScrollIntoViewAction,
     SelectAction,
     TypeAction,
@@ -38,6 +40,100 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_DOWNLOADS_DIR = Path("artifacts") / "downloads"
 _LOAD_STATES: frozenset[str] = frozenset({"domcontentloaded", "load", "networkidle"})
+
+_KEY_ALIASES: dict[str, str] = {
+    "ctrl": "Control",
+    "control": "Control",
+    "alt": "Alt",
+    "shift": "Shift",
+    "win": "Meta",
+    "meta": "Meta",
+    "super": "Meta",
+    "enter": "Enter",
+    "return": "Enter",
+    "esc": "Escape",
+    "escape": "Escape",
+    "tab": "Tab",
+    "bs": "Backspace",
+    "backspace": "Backspace",
+    "del": "Delete",
+    "delete": "Delete",
+    "space": "Space",
+    "up": "ArrowUp",
+    "down": "ArrowDown",
+    "left": "ArrowLeft",
+    "right": "ArrowRight",
+    "home": "Home",
+    "end": "End",
+    "pgup": "PageUp",
+    "pageup": "PageUp",
+    "pgdn": "PageDown",
+    "pagedown": "PageDown",
+    **{f"f{i}": f"F{i}" for i in range(1, 13)},
+}
+
+_JS_EXTRACT_TEXT = """
+([selector, maxChars]) => {
+  const root = selector
+    ? document.querySelector(selector)
+    : (document.querySelector('main, article, [role="main"]') || document.body);
+  if (!root) {
+    return { found: false, text: '', total_chars: 0, source: selector || 'body' };
+  }
+  const skipTags = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'SVG', 'TEMPLATE']);
+  const blockTags = new Set([
+    'ADDRESS', 'ARTICLE', 'ASIDE', 'BLOCKQUOTE', 'BR', 'DD', 'DIV', 'DL',
+    'DT', 'FIELDSET', 'FIGCAPTION', 'FIGURE', 'FOOTER', 'FORM', 'H1', 'H2',
+    'H3', 'H4', 'H5', 'H6', 'HEADER', 'HR', 'LI', 'MAIN', 'NAV', 'OL',
+    'P', 'PRE', 'SECTION', 'TABLE', 'TR', 'UL'
+  ]);
+  const chunks = [];
+  function walk(node) {
+    if (!node) return;
+    if (node.nodeType === Node.TEXT_NODE) {
+      const txt = (node.nodeValue || '').replace(/\\s+/g, ' ');
+      if (txt.trim()) chunks.push(txt);
+      return;
+    }
+    if (node.nodeType !== Node.ELEMENT_NODE) return;
+    if (skipTags.has(node.tagName)) return;
+    if (node.hasAttribute('hidden') || node.getAttribute('aria-hidden') === 'true') return;
+    const isBlock = blockTags.has(node.tagName);
+    if (isBlock) chunks.push('\\n');
+    for (const child of node.childNodes) walk(child);
+    if (isBlock) chunks.push('\\n');
+  }
+  walk(root);
+  const cleaned = chunks
+    .join('')
+    .replace(/[ \\t]+\\n/g, '\\n')
+    .replace(/\\n[ \\t]+/g, '\\n')
+    .replace(/\\n{3,}/g, '\\n\\n')
+    .trim();
+  const totalChars = cleaned.length;
+  const truncated = totalChars > maxChars;
+  const sliced = truncated ? cleaned.slice(0, maxChars).trimEnd() : cleaned;
+  return {
+    found: true,
+    text: sliced,
+    total_chars: totalChars,
+    truncated: truncated,
+    source: selector || root.tagName.toLowerCase(),
+  };
+}
+"""
+
+
+def normalize_playwright_key(raw_key: str) -> str:
+    """Normalize key names/combos (e.g., 'ctrl+s', 'alt+left', 'enter') for Playwright."""
+    parts = [p.strip() for p in raw_key.split("+") if p.strip()]
+    if not parts:
+        raise ValueError(f"Empty key specification: {raw_key!r}")
+    normalized: list[str] = []
+    for part in parts:
+        mapped = _KEY_ALIASES.get(part.lower())
+        normalized.append(mapped if mapped is not None else part)
+    return "+".join(normalized)
 
 _JS_HAS_STAMPS = """
 () => {
@@ -99,7 +195,13 @@ class WebActuator:
         download_dir: Path | None = None,
         on_download: Callable[[dict[str, Any]], None] | None = None,
         poll_interval_s: float = 0.1,
+        default_scroll_px: int = 500,
+        default_extract_chars: int = 8000,
     ) -> None:
+        if default_scroll_px < 1:
+            raise ValueError("default_scroll_px must be >= 1")
+        if default_extract_chars < 1:
+            raise ValueError("default_extract_chars must be >= 1")
         self.manager = manager
         self._artifact_store = artifact_store if artifact_store is not None else ArtifactStore()
         self._run_id = run_id
@@ -108,6 +210,8 @@ class WebActuator:
         )
         self._on_download = on_download
         self._poll_interval_s = poll_interval_s
+        self._default_scroll_px = default_scroll_px
+        self._default_extract_chars = default_extract_chars
         self._listening_page: Page | None = None
         self._pending_downloads: list[asyncio.Task[dict[str, Any]]] = []
         self._saved_downloads: list[dict[str, Any]] = []
@@ -264,6 +368,76 @@ class WebActuator:
         state = await observe_web_page(page)
         return {"scrolled_n": action.n, "element_count": len(state.elements)}
 
+    async def scroll(self, action: ScrollAction) -> dict[str, Any]:
+        """Scroll viewport dynamically in the requested direction."""
+        page = await self._get_page()
+        delta = action.amount * self._default_scroll_px
+        dx = delta if action.direction == "right" else (-delta if action.direction == "left" else 0)
+        dy = delta if action.direction == "down" else (-delta if action.direction == "up" else 0)
+        pos: dict[str, Any] = await page.evaluate(
+            "([dx, dy]) => { window.scrollBy(dx, dy); "
+            "return { x: Math.round(window.scrollX), y: Math.round(window.scrollY) }; }",
+            [dx, dy],
+        )
+        return {
+            "direction": action.direction,
+            "dx": dx,
+            "dy": dy,
+            "scroll_x": int(pos["x"]),
+            "scroll_y": int(pos["y"]),
+        }
+
+    async def press(self, action: PressAction) -> dict[str, Any]:
+        """Press a normalized keyboard key or shortcut on the active page."""
+        page = await self._get_page()
+        pw_key = normalize_playwright_key(action.key)
+        await page.keyboard.press(pw_key)
+        return {"pressed": pw_key}
+
+    async def go_back(self, *, timeout_s: float = 10.0) -> dict[str, Any]:
+        """Navigate back one entry in browser history (supports MPA and SPA history)."""
+        page = await self._get_page()
+        before_url = page.url
+        resp = await page.go_back(wait_until="domcontentloaded", timeout=timeout_s * 1000.0)
+        after_url = page.url
+        if after_url in ("", "about:blank") and before_url not in ("", "about:blank"):
+            await page.go_forward(wait_until="domcontentloaded", timeout=timeout_s * 1000.0)
+            raise RuntimeError(
+                f"Browser cannot go back: no prior history page before {before_url!r}"
+            )
+        if resp is None and after_url == before_url:
+            raise RuntimeError(
+                f"Browser cannot go back: no prior history entry from {before_url!r}"
+            )
+        status = resp.status if resp is not None else 200
+        title = await page.title()
+        return {"url": after_url, "title": title, "status": status}
+
+    async def extract_text(
+        self,
+        *,
+        max_chars: int | None = None,
+        selector: str | None = None,
+    ) -> dict[str, Any]:
+        """Extract visible readable text from HTML5 landmarks without DOM mutation."""
+        cap = max_chars if max_chars is not None else self._default_extract_chars
+        if cap < 1:
+            raise ValueError("max_chars must be >= 1")
+        page = await self._get_page()
+        raw: dict[str, Any] = await page.evaluate(_JS_EXTRACT_TEXT, [selector, cap])
+        if not bool(raw.get("found", False)):
+            raise LookupError(f"extract_text selector not found: {selector!r}")
+        text = str(raw["text"])
+        return {
+            "url": page.url,
+            "title": await page.title(),
+            "text": text,
+            "char_count": len(text),
+            "total_chars": int(raw["total_chars"]),
+            "truncated": bool(raw["truncated"]),
+            "source_selector": str(raw["source"]),
+        }
+
     async def _poll_until(
         self,
         *,
@@ -378,6 +552,8 @@ def register_web_executors(dispatcher: ActionDispatcher, actuator: WebActuator) 
     dispatcher.register("type", actuator.type)  # type: ignore[arg-type]
     dispatcher.register("select", actuator.select)  # type: ignore[arg-type]
     dispatcher.register("read", actuator.read)  # type: ignore[arg-type]
+    dispatcher.register("press", actuator.press)  # type: ignore[arg-type]
+    dispatcher.register("scroll", actuator.scroll)  # type: ignore[arg-type]
     dispatcher.register("scroll_into_view", actuator.scroll_into_view)  # type: ignore[arg-type]
     dispatcher.register("wait_until", actuator.wait_until)  # type: ignore[arg-type]
     dispatcher.register("screenshot", actuator.screenshot)  # type: ignore[arg-type]

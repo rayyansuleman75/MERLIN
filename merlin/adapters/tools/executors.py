@@ -307,10 +307,17 @@ def build_default_tool_executors(
     async def _summarize(args: dict[str, Any]) -> Any:
         if router is None:
             raise RuntimeError("llm.summarize requires a configured ModelRouter")
+        raw_text = args["text"]
+        if isinstance(raw_text, dict) and isinstance(raw_text.get("text"), str):
+            text_val = raw_text["text"]
+        elif isinstance(raw_text, (dict, list)):
+            text_val = json.dumps(raw_text, ensure_ascii=False)
+        else:
+            text_val = str(raw_text)
         req_tag = re.sub(r"[^A-Za-z0-9_-]+", "", str(args.get("request_id", "sum")))[:12]
         return await llm_summarize(
             router,
-            str(args["text"]),
+            text_val,
             instruction=str(
                 args.get("instruction")
                 or "Summarize concisely preserving exact facts and numbers."

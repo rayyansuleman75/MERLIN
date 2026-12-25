@@ -188,6 +188,46 @@
       "default_gate": "G1"
     },
     {
+      "name": "browser.back",
+      "description": "Navigate back one entry in browser history.",
+      "params": {},
+      "returns": "dict",
+      "irreversible": false,
+      "default_gate": null
+    },
+    {
+      "name": "browser.extract",
+      "description": "Extract readable main-content text from the currently open web page.",
+      "params": {
+        "max_chars": {"type": "int", "required": false, "description": "Max characters to return (default 8000)."},
+        "selector": {"type": "str", "required": false, "description": "Optional CSS selector scope."}
+      },
+      "returns": "dict",
+      "irreversible": false,
+      "default_gate": null
+    },
+    {
+      "name": "browser.scroll",
+      "description": "Scroll the currently open web page up, down, left, or right.",
+      "params": {
+        "direction": {"type": "str", "required": false, "description": "down, up, left, or right (default down)."},
+        "amount": {"type": "int", "required": false, "description": "Scroll step count >= 1."}
+      },
+      "returns": "dict",
+      "irreversible": false,
+      "default_gate": null
+    },
+    {
+      "name": "browser.press",
+      "description": "Press a keyboard key or shortcut on the active web page (e.g. enter, escape, alt+left).",
+      "params": {
+        "key": {"type": "str", "required": true, "description": "Key name or shortcut combination."}
+      },
+      "returns": "dict",
+      "irreversible": false,
+      "default_gate": null
+    },
+    {
       "name": "uia.focus",
       "description": "Locate and target a desktop application window by title pattern.",
       "params": {
