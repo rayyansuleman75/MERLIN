@@ -5,11 +5,14 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any, Literal, Protocol
 from urllib.parse import urlparse
+
+from pydantic import BaseModel, ConfigDict
 
 from merlin.adapters.action.cdp import WebActuator, register_web_executors
 from merlin.adapters.action.fsops import (
@@ -32,22 +35,34 @@ from merlin.adapters.perception.escalation import (
 from merlin.adapters.perception.profiles import PerceptionMode, TreeQuality
 from merlin.adapters.perception.uia import UiaDesktopManager
 from merlin.adapters.tools.executors import NotifyFn, SearchFn, ToolFn, build_default_tool_executors
-from merlin.core.audit import ArtifactStore
-from merlin.core.compact import CompactPageState, RenderedCompactState
+from merlin.core.audit import ArtifactStore, AuditStore
+from merlin.core.compact import CompactPageState, RenderedCompactState, render_compact_state
 from merlin.core.dsl import (
     Action,
     ActionDispatcher,
     FsAction,
+    GateKind,
     LaunchAction,
     NavigateAction,
+    PressAction,
     ReadAction,
     ResultEnvelope,
+    ScrollAction,
+    ScrollDirection,
     TypeAction,
     parse_action,
 )
-from merlin.core.loop import PlanStep, RunPlan
-from merlin.core.planning import DagPlan, ToolRegistry, topological_order
-from merlin.core.verify import ObservationContext, ObservedElement, UrlContainsSpec
+from merlin.core.gates import EvidencePack, GateQueue, GateRequest
+from merlin.core.kill_switch import KillSwitch
+from merlin.core.loop import CheckpointStore, EventHook, PlanStep, RunPlan, RunStatus
+from merlin.core.planning import DagNode, DagPlan, ToolRegistry, topological_order
+from merlin.core.verify import (
+    ObservationContext,
+    ObservedElement,
+    UrlContainsSpec,
+    VerificationResult,
+    poll_postcondition,
+)
 from merlin.pool import ChatMessage, ChatRequest, ModelRouter, PoolError, chat_json
 
 logger = logging.getLogger(__name__)
@@ -60,11 +75,16 @@ LIVE_TOOL_NAMES: frozenset[str] = frozenset(
         "browser.click",
         "browser.type",
         "browser.submit",
+        "browser.scroll",
+        "browser.press",
         "uia.focus",
         "uia.click",
         "uia.type",
     }
 )
+
+_SCROLL_DIRS: frozenset[str] = frozenset({"up", "down", "left", "right"})
+_REF_TOKEN_RE = re.compile(r"\$([a-zA-Z_][a-zA-Z0-9_]*)((?:\.[a-zA-Z0-9_]+)*)")
 
 
 class ProfileLookup(Protocol):
@@ -107,6 +127,30 @@ def dag_to_run_plan(dag: DagPlan, registry: ToolRegistry) -> RunPlan:
                     description=node.description or f"Navigate to {url}",
                     action=NavigateAction(url=url),
                     expect=expect,
+                    irreversible=spec.irreversible,
+                    gate_kind=spec.default_gate,
+                )
+            )
+        elif node.tool == "browser.scroll":
+            raw_dir = str(node.args.get("direction", "down")).lower()
+            direction: ScrollDirection = raw_dir if raw_dir in _SCROLL_DIRS else "down"  # type: ignore[assignment]
+            amount = max(1, int(node.args.get("amount", 1)))
+            steps.append(
+                PlanStep(
+                    step_index=idx,
+                    description=node.description or f"Scroll {direction}",
+                    action=ScrollAction(direction=direction, amount=amount),
+                    irreversible=spec.irreversible,
+                    gate_kind=spec.default_gate,
+                )
+            )
+        elif node.tool == "browser.press":
+            key = str(node.args["key"])
+            steps.append(
+                PlanStep(
+                    step_index=idx,
+                    description=node.description or f"Press {key}",
+                    action=PressAction(key=key),
                     irreversible=spec.irreversible,
                     gate_kind=spec.default_gate,
                 )
@@ -178,7 +222,7 @@ class MultiBodyRuntime:
         self._router = router
         self._profiles = profile_store
         self._escalator = escalator
-        self._tool_executors: dict[str, ToolFn] = (
+        base_tools: dict[str, ToolFn] = (
             dict(tool_executors)
             if tool_executors is not None
             else build_default_tool_executors(
@@ -189,6 +233,9 @@ class MultiBodyRuntime:
                 collision_policy=collision_policy,
             )
         )
+        base_tools.setdefault("browser.back", self._tool_browser_back)
+        base_tools.setdefault("browser.extract", self._tool_browser_extract)
+        self._tool_executors = base_tools
         self._active_body: ActiveBody = "web"
         self._active_tree_quality: TreeQuality = "rich"
         self._last_read_value: str | None = None
@@ -222,6 +269,19 @@ class MultiBodyRuntime:
     @property
     def desktop_manager(self) -> UiaDesktopManager:
         return self._uia
+
+    async def _tool_browser_back(self, _args: dict[str, Any]) -> dict[str, Any]:
+        self._active_body = "web"
+        return await self._web.go_back()
+
+    async def _tool_browser_extract(self, args: dict[str, Any]) -> dict[str, Any]:
+        self._active_body = "web"
+        raw_cap = args.get("max_chars")
+        raw_sel = args.get("selector")
+        return await self._web.extract_text(
+            max_chars=int(raw_cap) if raw_cap is not None else None,
+            selector=str(raw_sel) if raw_sel is not None else None,
+        )
 
     def set_run_id(self, run_id: str) -> None:
         """Scope run artifacts (AUD-02) and escalation logs to run_id."""
@@ -512,3 +572,266 @@ class MultiBodyRuntime:
 
     async def close(self) -> None:
         await self._pw.close()
+
+
+class LiveDagReport(BaseModel):
+    """Structured result emitted by execute_live_dag across mixed GUI/tool DAGs."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    run_id: str
+    status: RunStatus
+    steps_total: int
+    steps_completed: int
+    outputs: dict[str, Any]
+    final_output: Any = None
+    duration_ms: float
+    inv1_violations: int
+    inv6_valid: bool
+    cost_usd: float
+
+
+def _lookup_dotted(outputs: Mapping[str, Any], root: str, dotted: str) -> Any:
+    if root not in outputs:
+        raise KeyError(f"Unresolved output reference: ${root}{dotted}")
+    cur: Any = outputs[root]
+    if dotted:
+        for part in dotted.lstrip(".").split("."):
+            if isinstance(cur, Mapping) and part in cur:
+                cur = cur[part]
+            else:
+                raise KeyError(f"Unresolved output path: ${root}{dotted}")
+    return cur
+
+
+def _resolve_live_arg(value: Any, outputs: Mapping[str, Any]) -> Any:
+    if isinstance(value, str):
+        trimmed = value.strip()
+        full = _REF_TOKEN_RE.fullmatch(trimmed)
+        if full:
+            return _lookup_dotted(outputs, full.group(1), full.group(2))
+
+        def _repl(match: re.Match[str]) -> str:
+            val = _lookup_dotted(outputs, match.group(1), match.group(2))
+            if isinstance(val, dict) and isinstance(val.get("text"), str):
+                return str(val["text"])
+            if isinstance(val, (dict, list)):
+                return json.dumps(val, ensure_ascii=False)
+            return str(val)
+
+        return _REF_TOKEN_RE.sub(_repl, value)
+    if isinstance(value, list):
+        return [_resolve_live_arg(v, outputs) for v in value]
+    if isinstance(value, dict):
+        return {k: _resolve_live_arg(v, outputs) for k, v in value.items()}
+    return value
+
+
+def _build_action_for_node(
+    node: DagNode,
+    resolved_args: dict[str, Any],
+) -> tuple[Action | None, UrlContainsSpec | None]:
+    if node.tool == "browser.navigate":
+        url = str(resolved_args["url"])
+        parsed = urlparse(url)
+        sub = f"{parsed.netloc}{parsed.path.rstrip('/')}" if parsed.netloc else ""
+        return (NavigateAction(url=url), UrlContainsSpec(substring=sub) if sub else None)
+    if node.tool == "browser.scroll":
+        raw_dir = str(resolved_args.get("direction", "down")).lower()
+        direction: ScrollDirection = (
+            raw_dir if raw_dir in _SCROLL_DIRS else "down"  # type: ignore[assignment]
+        )
+        amt = max(1, int(resolved_args.get("amount", 1)))
+        return (ScrollAction(direction=direction, amount=amt), None)
+    if node.tool == "browser.press":
+        return (PressAction(key=str(resolved_args["key"])), None)
+    if node.tool == "uia.focus":
+        return (LaunchAction(app=str(resolved_args["window_title"])), None)
+    if node.tool.startswith("fs."):
+        sub_op = node.tool.split(".", 1)[1]
+        return (
+            FsAction(
+                op=sub_op,  # type: ignore[arg-type]
+                src=str(resolved_args["src"]) if "src" in resolved_args else None,
+                dst=str(resolved_args["dst"]) if "dst" in resolved_args else None,
+                path=str(resolved_args["path"]) if "path" in resolved_args else None,
+                max_depth=int(resolved_args.get("max_depth", 2)),
+            ),
+            None,
+        )
+    return (None, None)
+
+
+async def execute_live_dag(
+    dag: DagPlan,
+    registry: ToolRegistry,
+    runtime: MultiBodyRuntime,
+    *,
+    audit_store: AuditStore,
+    gate_queue: GateQueue,
+    checkpoint_store: CheckpointStore,
+    kill_switch: KillSwitch,
+    run_id: str,
+    on_event: EventHook | None = None,
+    poll_interval_s: float = 0.2,
+    poll_timeout_s: float = 8.0,
+) -> LiveDagReport:
+    """Execute a full mixed GUI + non-GUI DagPlan preserving $outputs and INV-1/INV-6."""
+    t0 = time.perf_counter()
+    ordered = topological_order(dag, registry)
+    runtime.set_run_id(run_id)
+    audit_store.start_run(run_id=run_id, task_text=dag.task, plan_json=dag.model_dump_json())
+
+    outputs: dict[str, Any] = {}
+    completed: list[int] = []
+    final_output: Any = None
+    last_verified: int | None = None
+
+    def _emit(ev_type: str, payload: dict[str, Any]) -> None:
+        if on_event is not None:
+            on_event(ev_type, payload)
+
+    def _finish_report(status: RunStatus, reason: str) -> LiveDagReport:
+        checkpoint_store.save(
+            run_id=run_id,
+            last_verified_step_index=last_verified,
+            completed_steps=tuple(completed),
+            state="HALTED" if status == "HALTED" else "REPORTING",
+            reason=reason,
+        )
+        cost_usd = runtime._router.ledger.total_cost_usd() if runtime._router else 0.0
+        inv1 = audit_store.count_ungated_irreversible()
+        inv6 = audit_store.verify_run_integrity(run_id).valid
+        rep = LiveDagReport(
+            run_id=run_id,
+            status=status,
+            steps_total=len(ordered),
+            steps_completed=len(completed),
+            outputs=outputs,
+            final_output=final_output,
+            duration_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+            inv1_violations=inv1,
+            inv6_valid=inv6,
+            cost_usd=cost_usd,
+        )
+        audit_store.finish_run(run_id=run_id, status=status, report_json=rep.model_dump_json())
+        _emit("run_finished", {"run_id": run_id, "status": status})
+        return rep
+
+    for idx, node in enumerate(ordered):
+        if kill_switch.is_triggered():
+            return _finish_report("HALTED", "Kill switch triggered")
+
+        spec = registry.get(node.tool)
+        resolved_args = {k: _resolve_live_arg(v, outputs) for k, v in node.args.items()}
+        is_gui_or_fs = node.tool in LIVE_TOOL_NAMES or node.tool.startswith("fs.")
+
+        compact_text = f"[TOOL] {node.tool}"
+        action_obj: Action | None = None
+        expect: UrlContainsSpec | None = None
+        intended_json = json.dumps({"tool": node.tool, "args": resolved_args}, sort_keys=True)
+
+        if is_gui_or_fs:
+            if not node.tool.startswith("fs."):
+                raw_state = await runtime.perceive()
+                rendered = render_compact_state(raw_state)
+                compact_text = rendered.text
+            else:
+                rendered = RenderedCompactState(
+                    text=compact_text,
+                    token_count=0,
+                    total_candidates=0,
+                    retained_count=0,
+                )
+
+            action_obj, expect = _build_action_for_node(node, resolved_args)
+            if action_obj is None:
+                clean_args = {k: v for k, v in resolved_args.items() if k != "n"}
+                desc = node.description or f"Execute {node.tool}"
+                args_json = json.dumps(clean_args, sort_keys=True)
+                pstep = PlanStep(
+                    step_index=idx,
+                    description=f"[{node.tool}] {desc} | args={args_json}",
+                    irreversible=spec.irreversible,
+                    gate_kind=spec.default_gate,
+                )
+                action_obj = await runtime.decide(pstep, rendered)
+            intended_json = action_obj.model_dump_json()
+
+        gate_id: str | None = None
+        if spec.irreversible or spec.default_gate is not None:
+            gate_kind: GateKind = spec.default_gate or "G1"
+            gate_id = f"{run_id}-s{idx}-{gate_kind}"
+            gate_queue.open_gate(
+                GateRequest(
+                    gate_id=gate_id,
+                    run_id=run_id,
+                    step_index=idx,
+                    kind=gate_kind,
+                    evidence=EvidencePack(
+                        compact_state=compact_text,
+                        intended_action=intended_json,
+                        diff_summary=node.description or node.tool,
+                        reason=f"Required gate before {node.tool}",
+                    ),
+                )
+            )
+            _emit("gate_wait", {"run_id": run_id, "gate_id": gate_id, "kind": gate_kind})
+            decision = await gate_queue.wait_for_decision(gate_id)
+            if decision.outcome == "abort":
+                return _finish_report("ABORTED", f"Operator aborted gate {gate_id}")
+            if (
+                is_gui_or_fs
+                and decision.outcome == "edit"
+                and decision.edited_action is not None
+            ):
+                action_obj = parse_action(decision.edited_action)
+                intended_json = action_obj.model_dump_json()
+
+        if action_obj is not None:
+            result = await runtime.act(action_obj, idx)
+        else:
+            result = await runtime.execute_tool(node.tool, resolved_args, step_index=idx)
+
+        if not result.success:
+            verify_res = VerificationResult(
+                passed=False,
+                kind="action_result",
+                reason=result.error or "tool execution failed",
+            )
+        elif expect is not None:
+            verify_res = await poll_postcondition(
+                expect,
+                runtime.probe,
+                poll_interval_s=poll_interval_s,
+                timeout_s=poll_timeout_s,
+            )
+        else:
+            verify_res = VerificationResult(
+                passed=True,
+                kind="tool_result",
+                reason="execution succeeded",
+            )
+
+        audit_store.append_step(
+            run_id=run_id,
+            step_index=idx,
+            compact_state=compact_text,
+            action_json=intended_json,
+            result_json=result.model_dump_json(),
+            verify_json=verify_res.model_dump_json(),
+            irreversible=spec.irreversible,
+            gate_id=gate_id,
+        )
+
+        if not verify_res.passed:
+            return _finish_report("FAILED", f"Step {idx} ({node.tool}) failed: {verify_res.reason}")
+
+        completed.append(idx)
+        last_verified = idx
+        final_output = result.output
+        if node.output is not None:
+            outputs[node.output] = result.output
+        _emit("step_verified", {"run_id": run_id, "step_index": idx})
+
+    return _finish_report("COMPLETED", f"Completed {len(completed)}/{len(ordered)} steps.")
