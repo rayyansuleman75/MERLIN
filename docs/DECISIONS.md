@@ -38,26 +38,29 @@ Format: *chose X over Y because Z; revisit-if W.*
 - **ADR-032 (2026-12-21) — `CLI-04` Control Table, `POOL-10` Burst Drill & Optional Tool Libraries:** Backed cross-process `merlin status/kill/resume` with SQLite `cli_control_signals`; built `scripts/pool_burst_drill.py` (`--mode mock|live`); implemented non-GUI tools in `merlin/adapters/tools/executors.py` using stdlib/httpx/ModelRouter (`csv` native; `.xlsx`/`pdf`/`pptx` lazily check optional `openpyxl`/`pypdf`/`python-pptx` and raise `ToolDependencyError` rather than bloating `environment.lock`).
 - **ADR-033 (2026-12-22) — `CMPT-03` Fixtures & `EVAL-01..04` Honest Labeling:** Added 10 hand-labeled recall fixtures (`tests/fixtures/cmpt/`) and 20 validated benchmark specs (`evals/tasks/`, `8 web / 6 desktop / 4 hybrid / 2 drift`) tied to locked GM-0 targets; `EvalRunner` enforces `live_eval` cannot auto-approve gates (`INV-1`), keeps unmeasured metrics (`HR`, `TTR vs. human`, `Esc`) explicitly `None`/`unmeasured`, and labels offline smoke runs `harness_smoke`.
 - **ADR-034 (2026-12-25) — Full-Stack `MultiBodyRuntime` & `live_adapter` (`GM-2` Prep):** Wired `ArtifactStore`, `EgressAuditStore`, `ProfileMemoryStore` demotion checks, `PerceptionEscalator`, `FsOperator`, and `build_default_tool_executors` into `MultiBodyRuntime` + `merlin/evals/live_adapter.py` with zero `merlin/core/` edits (`NFR-7` stays at `3 of <=4`); fixed `probe()` to expose `ObservedElement.text` and `last_value`; kept `dag_to_run_plan()` backward-compatible.
+- **ADR-035 (2026-12-25) — `GM-2` Live Runtime Fixes & Scope Note:** (1) Clarified dynamic runtime `n` resolution inside `registry.json` (data-only, zero `merlin/core/` edit) so grounded planners do not return `BLOCKED` for missing `browser.snapshot`. (2) Guarded `MultiBodyRuntime.perceive()` against escalating on truly unloaded `about:blank` tabs (`childElementCount === 0`, empty title/text) and caught transient `PoolError` (e.g., Gemini `503`) with explicit warning logs (`R1`). (3) Set `pool_burst_drill.py` defaults to `max_tokens=512` and `max_wait_s=5.0` (verified live `20/20`, `0` 429s, `9.24 s`, `$0.00`). (4) Temporarily deprioritized manual Urdu/RTL feature/demo focus (`C-8`/`FR-ACT-04` automated unit tests remain intact; formally revisit before final SRS acceptance). (5) Logged live findings honestly: `W2 TodoMVC` `item_rendered=False` (`browser.type` `expect=None` false-positive) and `audit_llm_calls` not yet mirrored from `CallLedger` in `run-report`.
 
 ## Module Completion Certificates (Doc 3 §12)
 
 | Module | Date | Contract Test | Evidence Path | Status |
 |---|---|---|---|---|
-- **ADR-010 (2026-12-20) — `POOL` adapters & Dec 2026 free tiers:** Chose generic `httpx` `openai_compat` + `gemini` adapters over heavyweight SDKs/LiteLLM to stay inside `NFR-4` (≤300 MB RAM) and inspect rate-limit headers directly; excluded Cerebras from default `providers.yaml` because its Dec 2026 trial requires a payment method and expires in 30 days (`NFR-5`).
-
-| `BOOT` | 2026-12-20 | `CT-BOOT` (local + `windows-latest` CI) | `docs/evidence/GM0/` | DONE (PR #2, `dc2cb5d`) |
-| `POOL` | 2026-12-20 | `CT-POOL` (`tests/contracts/test_ct_pool.py`) | `POOL-01..09` verified (`735ee7e`) | `M1.1` READY (`POOL-10` burst drill in Ph2)     |
-| `CMPT` | 2026-12-20 | `CT-CMPT` (`tests/contracts/test_ct_cmpt.py`) | `CMPT-01..02` verified (`ff50a4a`) | `M1.2` IN PROGRESS (`CMPT-03` fixtures after `DOM-02`) |
-| `DSL`  | 2026-12-21 | `CT-DSL` (`tests/contracts/test_ct_dsl.py`)   | `DSL-01..05` verified + frozen    | COMPLETE (`DSL_FROZEN = True`)                        |
-| `DOM`  | 2026-12-20 | `CT-DOM` (`tests/contracts/test_ct_dom_cdp.py`) | `DOM-01..03,05` verified (`M1.2`) | `M1.2` IN PROGRESS (`DOM-04` virtualized in Ph2)      |
-| `CDP`  | 2026-12-20 | `CT-CDP` (`tests/contracts/test_ct_dom_cdp.py`) | `CDP-01,04` verified (`216e0de`) | `M1.2` IN PROGRESS (`CDP-02/03` in Ph2)               |
-| `UIA`  | 2026-12-20 | `CT-UIA` (`tests/contracts/test_ct_uia.py`)     | `UIA-01..02` verified (`M1.2`)   | `M1.2` IN PROGRESS (`UIA-03/04` in Ph4)               |
-| `UIAA` | 2026-12-20 | `CT-UIAA` (`tests/contracts/test_ct_uia.py`)    | `UIAA-01` verified (PR #9)       | `M1.2` COMPLETE (`UIAA-02..04` in Ph2)                |
-| `VER`  | 2026-12-21 | `CT-VER` (`tests/contracts/test_ct_ver_gate_aud.py`) | `VER-01..02` verified (`M1.4`) | `M1.4` IN PROGRESS (`VER-03..04` in Ph2)          |
-| `GATE` | 2026-12-21 | `CT-GATE` (`tests/contracts/test_ct_ver_gate_aud.py`) | `GATE-01` verified (`INV-4`)  | `M2.2` IN PROGRESS (`GATE-02..07` next)           |
-| `AUD`  | 2026-12-21 | `CT-AUD` (`tests/contracts/test_ct_ver_gate_aud.py`) | `AUD-01,03` verified (`69bf893`) | `M1.6` IN PROGRESS (`AUD-02` screenshot policy) |
-| `KRN`  | 2026-12-21 | `CT-KRN` (`tests/contracts/test_ct_krn.py`)          | `KRN-01,02,04,05` verified (`bd6d8f8`) | `M1.4` IN PROGRESS (`KRN-03` resume in Ph2) |
-| `PLN`  | 2026-12-21 | `CT-PLN` (`tests/contracts/test_ct_pln.py`)          | `PLN-01..03` verified (`0ec0ace`)   | `M1.3` READY (`PLN-04..06` in Ph2)          |
-| `CLI`  | 2026-12-21 | `test_cli_01_02.py` + `test_cli_03_05_live.py`       | `CLI-01..03,05` verified (`M2.2`)   | `M1.4` READY (`CLI-04` kill/resume w/ `KRN-03`) |
-| `DIST` | 2026-12-21 | `CT-DIST` (`tests/contracts/test_ct_dist_rply.py`)   | `DIST-01,02,05` pilot verified      | `M1.5` READY (`DIST-03/04` hardening Ph3)   |
-| `RPLY` | 2026-12-21 | `CT-RPLY` (`tests/contracts/test_ct_dist_rply.py`)   | `RPLY-01` 0-LLM replay verified     | `M1.5` READY (`RPLY-02..04` hardening Ph3)  |
+| `BOOT` | 2026-12-20 | `CT-BOOT` (local + `windows-latest` CI) | `docs/evidence/GM0/` | DONE (`dc2cb5d`) |
+| `POOL` | 2026-12-25 | `CT-POOL` + live `POOL-10` burst | `docs/evidence/GM2/pool_burst_drill.json` | DONE (`20/20`, `$0.00`, `9.24 s`) |
+| `CMPT` | 2026-12-25 | `CT-CMPT` + `cmpt_recall_report.py` | `docs/evidence/GM2/cmpt_recall_v0.json` | DONE (`10/10`, recall `1.0`) |
+| `DSL` | 2026-12-21 | `CT-DSL` (`tests/contracts/test_ct_dsl.py`) | `DSL-01..05` + additive `scroll_into_view` | COMPLETE (`V1_VERB_NAMES` frozen at 15) |
+| `DOM` | 2026-12-21 | `CT-DOM` (`tests/contracts/test_ct_dom_cdp.py`) | `DOM-01..05` (`virtual_list.html`) | Ph2 DONE (`DOM-06` in Ph4) |
+| `CDP` | 2026-12-21 | `CT-CDP` (`tests/contracts/test_ct_dom_cdp.py`) | `CDP-01..04` (`spa_async.html`) | DONE (`124bfd5`) |
+| `UIA` | 2026-12-21 | `CT-UIA` (`tests/contracts/test_ct_uia.py`) | `UIA-01..02, 05` (`profiles/gm0_apps.yaml`) | Ph2 DONE (`UIA-03/04` in Ph4) |
+| `UIAA` | 2026-12-25 | `CT-UIAA` + live Notepad `0 px` | `docs/evidence/GM2/gm2_stage2_capture.txt` | DONE (`733b7b1`) |
+| `OCRV` | 2026-12-25 | `CT-OCRV` + live Tier-2 `0` egress | `docs/evidence/GM2/gm2_stage2_capture.txt` | Ph2 DONE (live Gemini vision latency pending) |
+| `FSOP` | 2026-12-25 | `CT-FSOP` (`1.2 GB` `D:<->C:`) + live `G2` | `docs/evidence/GM2/gm2_stage2_capture.txt` | DONE (`e56b54e`) |
+| `MEM` | 2026-12-25 | `CT-MEM` + live `L3->G3->L0 11.5 ms` | `docs/evidence/GM2/gm2_stage2_capture.txt` | Ph2 DONE (`MEM-06` cond. Ph4) |
+| `VER` | 2026-12-21 | `CT-VER` (`test_ct_block2f.py`) | `VER-01..04` (`1106ce9`) | DONE (live `expect=None` gap logged) |
+| `GATE` | 2026-12-25 | `CT-GATE` (`INV-4`) + live `G1/G2/G3/G5` | `docs/evidence/GM2/gm2_stage2_capture.txt` | Ph2 DONE (`G4` deferred Ph6, `ADR-025`) |
+| `AUD` | 2026-12-21 | `CT-AUD` (`INV-6`) + `test_aud_02_artifacts.py` | `AUD-01..03` (`124bfd5`) | DONE (`audit_llm_calls` mirror follow-up) |
+| `KRN` | 2026-12-21 | `CT-KRN` (20-kill fuzz) | `KRN-01..05` (`1106ce9`) | DONE (`NFR-7` = `10` total / `3` Ph2) |
+| `PLN` | 2026-12-25 | `CT-PLN` + live `W1`/`W2` plans | `PLN-01..06` (`1106ce9` + `registry.json`) | DONE (`Ph2`) |
+| `CLI` | 2026-12-21 | `test_cli_01_02/03_05_live/04_pool10_tools.py` | `CLI-01..05` (`8d0b762`) | DONE (`Ph2`) |
+| `EVAL` | 2026-12-25 | `test_ct_cmpt03_eval.py` (20 specs) | `docs/evidence/GM2/gm2_stage2_summary.json` | IN PROGRESS (`W2-TodoMVC` + 20-task `live_eval` pending) |
+| `DIST` | 2026-12-21 | `CT-DIST` (`tests/contracts/test_ct_dist_rply.py`) | `DIST-01,02,05` pilot verified | `M1.5` READY (`DIST-03/04` hardening Ph3) |
+| `RPLY` | 2026-12-21 | `CT-RPLY` (`tests/contracts/test_ct_dist_rply.py`) | `RPLY-01` 0-LLM replay verified | `M1.5` READY (`RPLY-02..04` hardening Ph3) |

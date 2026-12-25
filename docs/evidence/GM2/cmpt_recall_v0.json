@@ -1,0 +1,119 @@
+{
+  "fixture_count": 10,
+  "total_expected": 25,
+  "total_found": 25,
+  "aggregate_recall": 1.0,
+  "all_checks_ok": true,
+  "fixtures": [
+    {
+      "name": "dropdown_select",
+      "expected": 2,
+      "found": 2,
+      "recall": 1.0,
+      "tokens": 114,
+      "truncated": false,
+      "meta_ok": true,
+      "forbidden_hits": [],
+      "passed": true
+    },
+    {
+      "name": "virtualized_list",
+      "expected": 3,
+      "found": 3,
+      "recall": 1.0,
+      "tokens": 597,
+      "truncated": true,
+      "meta_ok": true,
+      "forbidden_hits": [],
+      "passed": true
+    },
+    {
+      "name": "shadow_dom_controls",
+      "expected": 3,
+      "found": 3,
+      "recall": 1.0,
+      "tokens": 55,
+      "truncated": false,
+      "meta_ok": true,
+      "forbidden_hits": [],
+      "passed": true
+    },
+    {
+      "name": "same_origin_iframe",
+      "expected": 2,
+      "found": 2,
+      "recall": 1.0,
+      "tokens": 45,
+      "truncated": false,
+      "meta_ok": true,
+      "forbidden_hits": [],
+      "passed": true
+    },
+    {
+      "name": "modal_dialog_session_timer",
+      "expected": 2,
+      "found": 2,
+      "recall": 1.0,
+      "tokens": 248,
+      "truncated": true,
+      "meta_ok": true,
+      "forbidden_hits": [],
+      "passed": true
+    },
+    {
+      "name": "password_login_form",
+      "expected": 3,
+      "found": 3,
+      "recall": 1.0,
+      "tokens": 67,
+      "truncated": false,
+      "meta_ok": true,
+      "forbidden_hits": [],
+      "passed": true
+    },
+    {
+      "name": "ad_tracking_url_trap",
+      "expected": 1,
+      "found": 1,
+      "recall": 1.0,
+      "tokens": 146,
+      "truncated": false,
+      "meta_ok": true,
+      "forbidden_hits": [],
+      "passed": true
+    },
+    {
+      "name": "urdu_rtl_mixed_form",
+      "expected": 3,
+      "found": 3,
+      "recall": 1.0,
+      "tokens": 59,
+      "truncated": false,
+      "meta_ok": true,
+      "forbidden_hits": [],
+      "passed": true
+    },
+    {
+      "name": "mixed_decorative_and_interactive",
+      "expected": 3,
+      "found": 3,
+      "recall": 1.0,
+      "tokens": 286,
+      "truncated": true,
+      "meta_ok": true,
+      "forbidden_hits": [],
+      "passed": true
+    },
+    {
+      "name": "aria_toggle_and_expand",
+      "expected": 3,
+      "found": 3,
+      "recall": 1.0,
+      "tokens": 42,
+      "truncated": false,
+      "meta_ok": true,
+      "forbidden_hits": [],
+      "passed": true
+    }
+  ]
+}

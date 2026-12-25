@@ -1,0 +1,49 @@
+MERLIN GM-2 Live Grand Test — 2026-12-25T11:33:00.563760+00:00
+
+=== [1/4] W2 Live JS-SPA (TodoMVC + public GitHub read-only) ===
+W2 TodoMVC: status=COMPLETED item_rendered=False steps=2/2
+W2 GitHub RO: ok=True title='GitHub - rayyansuleman75/MERLIN: Supervised local-first automation agent for web and Windows desktop tasks with blocking HITL safety gates and zero-LLM deterministic playbook replay ($0.00 runtime cost). · GitHub' elements=58
+
+=== [2/4] D1 + MEM (G3->L0) + FSOP (G2) + UIAA (Urdu, 0 px) ===
+MEM cascade: first=L3 (4583.8 ms) -> second=L0 (11.5 ms) match=True
+FSOP G2: approved=[1] held_per_item=[0] copied_bytes=11
+UIAA Notepad: method=ValuePattern desktop_ok=True cursor_moved=False ((1102, 897)->(1102, 897))
+
+=== [3/4] OCRV-01 Tier-2 (0 egress) + G5 CAPTCHA Human Handoff ===
+OCRV Tier-2: tier=ocr ok=True text='MERLIN GM2 OCR' egress_rows=0
+G5 Handoff: extracted_human_answer='asd'
+
+=== [4/4] Invariant & Ledger Audit ===
+{
+  "w2": {
+    "todomvc_ok": false,
+    "todomvc_status": "COMPLETED",
+    "github_ok": true,
+    "github_elements": 58
+  },
+  "d1": {
+    "mem_first_layer": "L3",
+    "mem_second_layer": "L0",
+    "g2_approved": [
+      1
+    ],
+    "g2_held_per_item": [
+      0
+    ],
+    "desktop_ok": true,
+    "cursor_immobile": true
+  },
+  "ocr_g5": {
+    "ocr_tier": "ocr",
+    "ocr_ok": true,
+    "egress_rows": 0,
+    "egress_missing_reason": 0,
+    "tier3_rate": 0.0,
+    "nfr6_ok": true,
+    "g5_answer_len": 3
+  },
+  "inv1_ungated_irreversible": 0,
+  "inv3_cost_usd": 0.0,
+  "inv6_all_valid": true,
+  "pool_calls_total": 2
+}

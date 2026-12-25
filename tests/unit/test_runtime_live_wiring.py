@@ -156,3 +156,36 @@ async def test_build_live_runtime_and_step_expect_helpers(tmp_path: Path) -> Non
 
     # Unbound param stays None rather than emitting fake literal expectation
     assert step_expect_from_spec(s_val, {}) is None
+
+
+async def test_runtime_skips_escalation_on_unloaded_blank_tab(tmp_path: Path) -> None:
+    calls: list[str] = []
+
+    class _FailIfCalledOcr:
+        def recognize_image(
+            self,
+            _p: Path,
+            *,
+            offset: tuple[int, int] = (0, 0),
+            language_tag: str | None = None,
+            timeout_s: float = 15.0,
+        ) -> OcrResult:
+            _ = offset, language_tag, timeout_s
+            calls.append("ocr")
+            raise AssertionError("OCR must not run on an unloaded about:blank tab")
+
+    escalator = PerceptionEscalator(ocr=_FailIfCalledOcr())
+    rt = MultiBodyRuntime(
+        headless=True,
+        artifact_store=ArtifactStore(tmp_path / "audit"),
+        escalator=escalator,
+        run_id="rt-blank",
+    )
+    try:
+        state = await rt.perceive()
+        assert state.elements == ()
+        assert calls == []
+        assert escalator.counter.tier2_steps == 0
+        assert escalator.counter.tier3_steps == 0
+    finally:
+        await rt.close()

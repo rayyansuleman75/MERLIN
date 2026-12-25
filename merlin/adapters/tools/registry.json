@@ -158,9 +158,9 @@
     },
     {
       "name": "browser.click",
-      "description": "Click an indexed interactive web element.",
+      "description": "Click a web element. Runtime observes live DOM before each step; no snapshot tool needed.",
       "params": {
-        "n": {"type": "int", "required": true, "description": "1-based element index."}
+        "n": {"type": "int", "required": true, "description": "Placeholder index (e.g. 1); runtime resolves actual element from description."}
       },
       "returns": "dict",
       "irreversible": false,
@@ -168,9 +168,9 @@
     },
     {
       "name": "browser.type",
-      "description": "Type text into an indexed web input field.",
+      "description": "Type text into a web input. Runtime observes live DOM before each step; no snapshot tool needed.",
       "params": {
-        "n": {"type": "int", "required": true, "description": "1-based element index."},
+        "n": {"type": "int", "required": true, "description": "Placeholder index (e.g. 1); runtime resolves actual element from description."},
         "text": {"type": "str", "required": true, "description": "Text to enter."}
       },
       "returns": "dict",
@@ -179,9 +179,9 @@
     },
     {
       "name": "browser.submit",
-      "description": "Submit a web form or trigger an irreversible web confirmation.",
+      "description": "Submit a web form (G1 gated). Runtime observes live DOM before each step; no snapshot tool needed.",
       "params": {
-        "n": {"type": "int", "required": true, "description": "1-based submit element index."}
+        "n": {"type": "int", "required": true, "description": "Placeholder index (e.g. 1); runtime resolves actual submit control from description."}
       },
       "returns": "dict",
       "irreversible": true,
@@ -199,9 +199,9 @@
     },
     {
       "name": "uia.click",
-      "description": "Invoke an indexed desktop UI control pattern-first.",
+      "description": "Invoke a desktop control pattern-first. Runtime observes live UIA before each step; no snapshot tool needed.",
       "params": {
-        "n": {"type": "int", "required": true, "description": "1-based element index."}
+        "n": {"type": "int", "required": true, "description": "Placeholder index (e.g. 1); runtime resolves actual control from description."}
       },
       "returns": "dict",
       "irreversible": false,
@@ -209,9 +209,9 @@
     },
     {
       "name": "uia.type",
-      "description": "Set text on an indexed desktop control pattern-first.",
+      "description": "Set text on a desktop control pattern-first. Runtime observes live UIA before each step; no snapshot tool needed.",
       "params": {
-        "n": {"type": "int", "required": true, "description": "1-based element index."},
+        "n": {"type": "int", "required": true, "description": "Placeholder index (e.g. 1); runtime resolves actual control from description."},
         "text": {"type": "str", "required": true, "description": "Text to enter."}
       },
       "returns": "dict",

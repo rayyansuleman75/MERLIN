@@ -1,0 +1,17 @@
+{
+  "mode": "live",
+  "calls": 20,
+  "role": "decide",
+  "succeeded": 20,
+  "failed": 0,
+  "unhandled_429": 0,
+  "cascade_hops": 11,
+  "by_provider": {
+    "groq-qwen": 9,
+    "groq-small": 10,
+    "openrouter-free": 1
+  },
+  "total_cost_usd": 0.0,
+  "elapsed_ms": 9235.28,
+  "errors": []
+}

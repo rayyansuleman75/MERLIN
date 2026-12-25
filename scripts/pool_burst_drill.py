@@ -101,7 +101,7 @@ async def run_burst_drill(
             messages=(ChatMessage(role="user", content=f"Reply OK (burst #{idx})."),),
             role=role,  # type: ignore[arg-type]
             request_id=f"burst-{idx:02d}",
-            max_tokens=32,
+            max_tokens=512,
         )
         try:
             trace = await router.chat_with_trace(req)
@@ -137,7 +137,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--mode", choices=("mock", "live"), default="mock")
     parser.add_argument("--calls", type=int, default=20)
     parser.add_argument("--role", default="decide")
-    parser.add_argument("--max-wait-s", type=float, default=120.0)
+    parser.add_argument("--max-wait-s", type=float, default=5.0)
     parser.add_argument("--db", type=Path, default=Path("artifacts/burst_drill.db"))
     parser.add_argument("--out", type=Path, default=None)
     args = parser.parse_args(argv)
