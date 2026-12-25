@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import sys
 import uuid
 from collections.abc import Callable, Sequence
@@ -36,10 +37,17 @@ from merlin.core.planning import (
     load_tool_registry,
     plan_task,
 )
+from merlin.core.planning.planner import clarify_if_ambiguous
 from merlin.core.playbook import PlaybookError
 from merlin.core.replay import ReplayExecutor, ReplayReport
+from merlin.evals.live_adapter import build_live_runtime
 from merlin.pool import CallLedger, ModelRouter, load_pool_config
-from merlin.runtime import MultiBodyRuntime, UnsupportedLiveToolError, dag_to_run_plan
+from merlin.runtime import (
+    MultiBodyRuntime,
+    UnsupportedLiveToolError,
+    dag_to_run_plan,
+    execute_live_dag,
+)
 
 DEFAULT_DB_PATH = Path("merlin_local.db")
 
@@ -147,19 +155,41 @@ async def submit_plan_to_kernel(
     return report
 
 
+def _render_live_deliverables(
+    outputs: dict[str, Any],
+    final_output: Any,
+    renderer: CliProgressRenderer,
+) -> None:
+    renderer._write("--- DELIVERABLES ---")
+    if outputs:
+        for key, val in outputs.items():
+            if isinstance(val, dict) and isinstance(val.get("text"), str):
+                preview = val["text"][:600] + ("..." if len(val["text"]) > 600 else "")
+                renderer._write(f"[{key}] ({val.get('url', '')}):\n{preview}")
+            elif isinstance(val, (dict, list)):
+                renderer._write(f"[{key}]: {json.dumps(val, indent=2, ensure_ascii=False)}")
+            else:
+                renderer._write(f"[{key}]: {val}")
+    elif isinstance(final_output, (dict, list)):
+        renderer._write(json.dumps(final_output, indent=2, ensure_ascii=False))
+    elif final_output is not None:
+        renderer._write(str(final_output))
+
+
 async def run_live_task(
     task_text: str,
     *,
     db_path: Path,
     renderer: CliProgressRenderer,
     headed: bool = False,
+    artifacts_dir: Path = Path("artifacts/audit"),
     router: ModelRouter | None = None,
     registry: ToolRegistry | None = None,
     input_fn: Callable[[str], str] = input,
     stream: TextIO | None = None,
     kernel_factory: KernelFactory | None = None,
 ) -> int:
-    """Plan natural-language task -> execute across Web/Desktop -> terminal HITL -> distill."""
+    """Clarify -> plan full DAG -> execute Web/Desktop/FS/Tools + HITL -> deliverables."""
     active_router = (
         router
         if router is not None
@@ -167,18 +197,6 @@ async def run_live_task(
     )
     active_registry = registry if registry is not None else load_tool_registry()
     req_id = f"live-{uuid.uuid4().hex[:10]}"
-
-    renderer.render_task_header(task_text)
-    planned = await plan_task(active_router, active_registry, task_text, request_id=req_id)
-    renderer.render_plan(planned)
-    if isinstance(planned, BlockedPlan):
-        return 2
-
-    try:
-        run_plan = dag_to_run_plan(planned, active_registry)
-    except UnsupportedLiveToolError as exc:
-        renderer._write(f"UNSUPPORTED LIVE TOOL: {exc}")
-        return 1
 
     audit = AuditStore(db_path)
     gates = GateQueue(
@@ -199,64 +217,134 @@ async def run_live_task(
     checkpoints = CheckpointStore(db_path)
     kill_switch = KillSwitch()
     traj_store = TrajectoryStore(db_path)
-    runtime: MultiBodyRuntime | None = None
+    run_id = f"run-{uuid.uuid4().hex[:12]}"
 
+    # Test/custom kernel_factory path stays strictly backward-compatible with Phase 1 tests.
     if kernel_factory is not None:
+        renderer.render_task_header(task_text)
+        planned = await plan_task(active_router, active_registry, task_text, request_id=req_id)
+        renderer.render_plan(planned)
+        if isinstance(planned, BlockedPlan):
+            return 2
+        try:
+            run_plan = dag_to_run_plan(planned, active_registry)
+        except UnsupportedLiveToolError as exc:
+            renderer._write(f"UNSUPPORTED LIVE TOOL: {exc}")
+            return 1
         loop = kernel_factory(audit, gates, checkpoints, kill_switch, renderer)
-    else:
-        runtime = MultiBodyRuntime(headless=not headed, router=active_router)
-        loop = KernelLoop(
+        stop_gate = asyncio.Event()
+        gate_task = asyncio.create_task(
+            run_gate_prompt_loop(gates, stop_event=stop_gate, stream=stream, input_fn=input_fn)
+        )
+        try:
+            kernel_report = await loop.execute_plan(run_id=run_id, plan=run_plan)
+        finally:
+            stop_gate.set()
+            await gate_task
+        renderer.render_report(kernel_report)
+        if kernel_report.status == "COMPLETED":
+            entries = traj_store.load_run(run_id)
+            if entries:
+                has_unparam_literal = any(
+                    isinstance(act := parse_action(e.action_json), TypeAction)
+                    and bool(act.text)
+                    and not act.text.startswith("$")
+                    for e in entries
+                )
+                if has_unparam_literal:
+                    renderer._write(
+                        "SKIPPED PLAYBOOK SAVE (INV-2): unparameterized literal text "
+                        "detected in trajectory."
+                    )
+                else:
+                    pb_name = f"live_{run_id}"
+                    pb = distill_trajectory(run_id=run_id, name=pb_name, entries=entries)
+                    pb_path = PlaybookStore().save(pb)
+                    renderer._write(f"DISTILLED PLAYBOOK: {pb_path}")
+        return 0 if kernel_report.status == "COMPLETED" else 1
+
+    # Production operator CLI path: clarify -> plan full 24-tool DAG -> execute_live_dag.
+    # Start audit run here only so pre-execution G3 gates satisfy audit_gates FK constraints
+    # without colliding with KernelLoop.execute_plan()'s own start_run() in the factory path.
+    audit.start_run(run_id=run_id, task_text=task_text, plan_json="{}")
+    stop_gate = asyncio.Event()
+    gate_task = asyncio.create_task(
+        run_gate_prompt_loop(gates, stop_event=stop_gate, stream=stream, input_fn=input_fn)
+    )
+    runtime: MultiBodyRuntime | None = None
+    try:
+        ok, clarified = await clarify_if_ambiguous(task_text, gate_queue=gates, run_id=run_id)
+        if not ok:
+            audit.finish_run(
+                run_id=run_id,
+                status="ABORTED",
+                report_json=json.dumps({"reason": "aborted_at_clarification"}),
+            )
+            renderer._write("ABORTED during pre-execution clarification.")
+            return 1
+        effective_task = f"{task_text} (Clarification: {clarified})" if clarified else task_text
+
+        renderer.render_task_header(effective_task)
+        planned = await plan_task(
+            active_router, active_registry, effective_task, request_id=req_id
+        )
+        renderer.render_plan(planned)
+        if isinstance(planned, BlockedPlan):
+            audit.finish_run(
+                run_id=run_id,
+                status="BLOCKED",
+                report_json=planned.model_dump_json(),
+            )
+            return 2
+
+        stack = build_live_runtime(
+            db_path=db_path,
+            artifacts_dir=artifacts_dir,
+            router=active_router,
+            gate_queue=gates,
+            headless=not headed,
+            run_id=run_id,
+        )
+        runtime = stack.runtime
+        live_report = await execute_live_dag(
+            planned,
+            active_registry,
+            runtime,
             audit_store=audit,
             gate_queue=gates,
             checkpoint_store=checkpoints,
             kill_switch=kill_switch,
-            perceive=runtime.perceive,
-            decide=runtime.decide,
-            act=runtime.act,
-            probe=runtime.probe,
-            on_trajectory=traj_store.record,
+            run_id=run_id,
             on_event=renderer.handle_event,
         )
-
-    stop_gate = asyncio.Event()
-    gate_task = asyncio.create_task(
-        run_gate_prompt_loop(
-            gates,
-            stop_event=stop_gate,
-            stream=stream,
-            input_fn=input_fn,
-        )
-    )
-    run_id = f"run-{uuid.uuid4().hex[:12]}"
-    try:
-        report = await loop.execute_plan(run_id=run_id, plan=run_plan)
+    except BaseException as exc:
+        if audit.get_run_record(run_id).status == "RUNNING":
+            terminal = (
+                "HALTED"
+                if isinstance(exc, (KeyboardInterrupt, asyncio.CancelledError))
+                else "FAILED"
+            )
+            audit.finish_run(
+                run_id=run_id,
+                status=terminal,
+                report_json=json.dumps({"error": f"{type(exc).__name__}: {exc}"}),
+            )
+        raise
     finally:
         stop_gate.set()
         await gate_task
         if runtime is not None:
             await runtime.close()
 
-    renderer.render_report(report)
-    if report.status == "COMPLETED":
-        entries = traj_store.load_run(run_id)
-        if entries:
-            has_unparam_literal = any(
-                isinstance(act := parse_action(e.action_json), TypeAction)
-                and bool(act.text)
-                and not act.text.startswith("$")
-                for e in entries
-            )
-            if has_unparam_literal:
-                renderer._write(
-                    "SKIPPED PLAYBOOK SAVE (INV-2): unparameterized literal text "
-                    "detected in trajectory."
-                )
-            else:
-                pb_name = f"live_{run_id}"
-                pb = distill_trajectory(run_id=run_id, name=pb_name, entries=entries)
-                pb_path = PlaybookStore().save(pb)
-                renderer._write(f"DISTILLED PLAYBOOK: {pb_path}")
-    return 0 if report.status == "COMPLETED" else 1
+    renderer._write(
+        f"LIVE [{live_report.status}] run_id={live_report.run_id} | "
+        f"steps={live_report.steps_completed}/{live_report.steps_total} | "
+        f"duration={live_report.duration_ms:.1f} ms | "
+        f"INV-1={live_report.inv1_violations} | INV-6={live_report.inv6_valid} | "
+        f"cost=${live_report.cost_usd:.2f}"
+    )
+    _render_live_deliverables(live_report.outputs, live_report.final_output, renderer)
+    return 0 if live_report.status == "COMPLETED" else 1
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -300,6 +388,12 @@ def _build_parser() -> argparse.ArgumentParser:
         "--headed",
         action="store_true",
         help="Launch visible Chromium browser during --live / replay runs.",
+    )
+    run_cmd.add_argument(
+        "--artifacts-dir",
+        type=Path,
+        default=Path("artifacts/audit"),
+        help="Directory for run-scoped AUD-02 screenshots and artifacts.",
     )
     run_cmd.add_argument(
         "--plan-file",
@@ -677,6 +771,7 @@ def main(
                 db_path=args.db,
                 renderer=renderer,
                 headed=bool(args.headed),
+                artifacts_dir=args.artifacts_dir,
                 router=router,
                 registry=registry,
                 input_fn=input_fn,

@@ -680,7 +680,15 @@ async def execute_live_dag(
     t0 = time.perf_counter()
     ordered = topological_order(dag, registry)
     runtime.set_run_id(run_id)
-    audit_store.start_run(run_id=run_id, task_text=dag.task, plan_json=dag.model_dump_json())
+    try:
+        audit_store.get_run_record(run_id)
+        with audit_store._session() as conn:
+            conn.execute(
+                "UPDATE audit_runs SET task_text = ?, plan_json = ? WHERE run_id = ?",
+                (dag.task, dag.model_dump_json(), run_id),
+            )
+    except KeyError:
+        audit_store.start_run(run_id=run_id, task_text=dag.task, plan_json=dag.model_dump_json())
 
     outputs: dict[str, Any] = {}
     completed: list[int] = []
