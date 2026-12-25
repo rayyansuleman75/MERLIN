@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import csv
 import hashlib
+import html
 import importlib
 import json
+import logging
+import os
 import re
 from collections.abc import Awaitable, Callable
 from pathlib import Path
@@ -18,6 +21,20 @@ from merlin.adapters.action.fsops import CollisionPolicy, es_search, leveled_sca
 from merlin.pool.models import ChatMessage, ChatRequest
 from merlin.pool.router import ModelRouter
 
+logger = logging.getLogger(__name__)
+
+TAVILY_SEARCH_URL = "https://api.tavily.com/search"
+WIKIPEDIA_API_URL = "https://en.wikipedia.org/w/api.php"
+WIKIPEDIA_USER_AGENT = "MERLIN-Agent/0.1 (local supervised automation research project)"
+DEFAULT_SUMMARIZE_MAX_TOKENS = 2048
+DEFAULT_GROUNDED_INSTRUCTION = (
+    "Use ONLY facts explicitly present in the provided input. Preserve exact facts, dates, "
+    "and numbers. If the input is empty or lacks requested details, state explicitly what "
+    "is missing and do NOT invent or fill gaps from memory."
+)
+
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+
 ToolFn = Callable[[dict[str, Any]], Awaitable[Any]]
 SearchFn = Callable[[str, int], Awaitable[list[dict[str, str]]]]
 NotifyFn = Callable[[str, str], bool]
@@ -25,6 +42,14 @@ NotifyFn = Callable[[str, str], bool]
 
 class ToolDependencyError(RuntimeError):
     """Raised when an optional local format library (pypdf/openpyxl/python-pptx) is absent."""
+
+
+class SearchBackendError(RuntimeError):
+    """Raised on non-recoverable web search backend errors (e.g. bad API key)."""
+
+
+class SearchFallbackError(RuntimeError):
+    """Raised on transient/quota web search failures eligible for Wikipedia fallback."""
 
 
 def _validate_http_url(url: str) -> str:
@@ -86,38 +111,144 @@ async def http_download(
     return {"path": str(target), "size_bytes": total, "sha256": digest.hexdigest()}
 
 
-async def _default_web_search(query: str, limit: int) -> list[dict[str, str]]:
-    """Zero-cost DuckDuckGo Instant Answer API query (no API key, no anti-bot bypass)."""
-    async with httpx.AsyncClient(timeout=15.0) as client:
-        resp = await client.get(
-            "https://api.duckduckgo.com/",
-            params={"q": query, "format": "json", "no_html": "1", "skip_disambig": "1"},
-        )
+def _strip_html(raw: str) -> str:
+    return html.unescape(_HTML_TAG_RE.sub("", raw)).strip()
+
+
+async def search_tavily(
+    query: str,
+    limit: int,
+    *,
+    api_key: str,
+    client: httpx.AsyncClient | None = None,
+) -> list[dict[str, str]]:
+    """Query Tavily REST Search API using Bearer auth (free 1,000 credits/mo, no card)."""
+    payload = {
+        "query": query,
+        "search_depth": "basic",
+        "max_results": min(max(limit, 1), 20),
+    }
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+    }
+
+    async def _post(active: httpx.AsyncClient) -> dict[str, Any]:
+        resp = await active.post(TAVILY_SEARCH_URL, headers=headers, json=payload, timeout=20.0)
+        if resp.status_code in (401, 403):
+            raise SearchBackendError(
+                f"Tavily rejected API key (HTTP {resp.status_code}); check TAVILY_API_KEY in .env."
+            )
+        if resp.status_code in (429, 432, 433) or resp.status_code >= 500:
+            raise SearchFallbackError(f"Tavily unavailable/quota HTTP {resp.status_code}")
         resp.raise_for_status()
-        data: dict[str, Any] = resp.json()
+        body: dict[str, Any] = resp.json()
+        return body
+
+    try:
+        if client is not None:
+            data = await _post(client)
+        else:
+            async with httpx.AsyncClient(
+                transport=httpx.AsyncHTTPTransport(retries=2),
+            ) as owned:
+                data = await _post(owned)
+    except httpx.RequestError as exc:
+        raise SearchFallbackError(f"Tavily network error: {exc}") from exc
 
     results: list[dict[str, str]] = []
-    abstract = str(data.get("AbstractText") or "").strip()
-    if abstract:
+    for item in data.get("results") or []:
+        if not isinstance(item, dict):
+            continue
         results.append(
             {
-                "title": str(data.get("Heading") or query),
-                "url": str(data.get("AbstractURL") or ""),
-                "snippet": abstract,
+                "title": str(item.get("title") or "").strip(),
+                "url": str(item.get("url") or "").strip(),
+                "snippet": str(item.get("content") or "").strip(),
+                "source": "tavily",
             }
         )
-    for topic in data.get("RelatedTopics") or []:
-        if len(results) >= limit:
-            break
-        if isinstance(topic, dict) and topic.get("Text"):
-            results.append(
-                {
-                    "title": str(topic.get("Text", ""))[:80],
-                    "url": str(topic.get("FirstURL") or ""),
-                    "snippet": str(topic.get("Text") or ""),
-                }
-            )
     return results[:limit]
+
+
+async def search_wikipedia(
+    query: str,
+    limit: int,
+    *,
+    client: httpx.AsyncClient | None = None,
+) -> list[dict[str, str]]:
+    """Zero-key MediaWiki Action API search fallback (encyclopedic queries only)."""
+    params: dict[str, str | int] = {
+        "action": "query",
+        "list": "search",
+        "srsearch": query,
+        "srlimit": min(max(limit, 1), 20),
+        "utf8": 1,
+        "format": "json",
+    }
+    headers = {"User-Agent": WIKIPEDIA_USER_AGENT}
+
+    async def _get(active: httpx.AsyncClient) -> dict[str, Any]:
+        resp = await active.get(WIKIPEDIA_API_URL, params=params, headers=headers, timeout=15.0)
+        resp.raise_for_status()
+        body: dict[str, Any] = resp.json()
+        return body
+
+    if client is not None:
+        data = await _get(client)
+    else:
+        async with httpx.AsyncClient(
+            transport=httpx.AsyncHTTPTransport(retries=2),
+        ) as owned:
+            data = await _get(owned)
+
+    hits = (data.get("query") or {}).get("search") or []
+    results: list[dict[str, str]] = []
+    for item in hits:
+        if not isinstance(item, dict):
+            continue
+        pageid = item.get("pageid")
+        title = str(item.get("title") or "").strip()
+        snippet = _strip_html(str(item.get("snippet") or ""))
+        url = f"https://en.wikipedia.org/?curid={pageid}" if pageid is not None else ""
+        results.append(
+            {
+                "title": title,
+                "url": url,
+                "snippet": snippet,
+                "source": "wikipedia",
+            }
+        )
+    return results[:limit]
+
+
+async def _default_web_search(query: str, limit: int) -> list[dict[str, str]]:
+    """Config-driven search: Tavily API primary, zero-key Wikipedia API fallback."""
+    backend = os.getenv("WEB_SEARCH_BACKEND", "auto").strip().lower()
+    tavily_key = os.getenv("TAVILY_API_KEY", "").strip()
+
+    if backend == "wikipedia":
+        return await search_wikipedia(query, limit)
+    if backend == "tavily":
+        if not tavily_key:
+            raise SearchBackendError(
+                "WEB_SEARCH_BACKEND=tavily requires TAVILY_API_KEY in environment/.env"
+            )
+        return await search_tavily(query, limit, api_key=tavily_key)
+    if backend != "auto":
+        raise ValueError(
+            f"Unsupported WEB_SEARCH_BACKEND={backend!r} (expected auto|tavily|wikipedia)"
+        )
+
+    if tavily_key:
+        try:
+            return await search_tavily(query, limit, api_key=tavily_key)
+        except SearchFallbackError as exc:
+            logger.warning("Falling back to Wikipedia search after Tavily error: %s", exc)
+            return await search_wikipedia(query, limit)
+
+    logger.info("TAVILY_API_KEY not set; using zero-key Wikipedia API fallback")
+    return await search_wikipedia(query, limit)
 
 
 async def web_search(
@@ -135,20 +266,37 @@ async def web_search(
     return await fn(clean, limit)
 
 
+def _is_effectively_empty(raw: Any) -> bool:
+    if raw is None:
+        return True
+    if isinstance(raw, (list, dict, tuple, set)):
+        return len(raw) == 0
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        return not stripped or stripped in ("[]", "{}")
+    return False
+
+
 async def llm_summarize(
     router: ModelRouter,
     text: str,
     *,
-    instruction: str = "Summarize concisely preserving exact facts and numbers.",
+    instruction: str = "",
     request_id: str = "tool-summarize",
-    max_tokens: int = 1024,
+    max_tokens: int = DEFAULT_SUMMARIZE_MAX_TOKENS,
 ) -> str:
-    """Summarize text strictly through ModelRouter (EI-SW-1, $0.00 ledger)."""
-    if not text.strip():
-        raise ValueError("llm.summarize text must be non-empty")
+    """Summarize strictly grounded text through ModelRouter (EI-SW-1, $0.00 ledger)."""
+    if _is_effectively_empty(text):
+        raise ValueError("llm.summarize received empty input; refusing ungrounded summary")
+    extra = instruction.strip()
+    system_prompt = (
+        f"{DEFAULT_GROUNDED_INSTRUCTION}\n\nTask instruction: {extra}"
+        if extra
+        else DEFAULT_GROUNDED_INSTRUCTION
+    )
     req = ChatRequest(
         messages=(
-            ChatMessage(role="system", content=instruction),
+            ChatMessage(role="system", content=system_prompt),
             ChatMessage(role="user", content=text),
         ),
         role="compact",
@@ -308,6 +456,10 @@ def build_default_tool_executors(
         if router is None:
             raise RuntimeError("llm.summarize requires a configured ModelRouter")
         raw_text = args["text"]
+        if _is_effectively_empty(raw_text):
+            raise ValueError(
+                "llm.summarize received empty input; refusing ungrounded summary"
+            )
         if isinstance(raw_text, dict) and isinstance(raw_text.get("text"), str):
             text_val = raw_text["text"]
         elif isinstance(raw_text, (dict, list)):
@@ -315,14 +467,16 @@ def build_default_tool_executors(
         else:
             text_val = str(raw_text)
         req_tag = re.sub(r"[^A-Za-z0-9_-]+", "", str(args.get("request_id", "sum")))[:12]
+        raw_max_tok = args.get("max_tokens")
+        max_tok = (
+            int(raw_max_tok) if raw_max_tok is not None else DEFAULT_SUMMARIZE_MAX_TOKENS
+        )
         return await llm_summarize(
             router,
             text_val,
-            instruction=str(
-                args.get("instruction")
-                or "Summarize concisely preserving exact facts and numbers."
-            ),
+            instruction=str(args.get("instruction") or ""),
             request_id=f"tool-{req_tag}",
+            max_tokens=max_tok,
         )
 
     async def _pptx(args: dict[str, Any]) -> Any:
@@ -334,10 +488,20 @@ def build_default_tool_executors(
     async def _xls_write(args: dict[str, Any]) -> Any:
         return xls_write(str(args["file_path"]), list(args["rows"]), sheet=args.get("sheet"))
 
-    async def _fs_move(args: dict[str, Any]) -> Any:
-        policy: CollisionPolicy = (
-            "auto_rename" if args.get("collision") == "auto_rename" else collision_policy
+    def _resolve_collision(raw: Any) -> CollisionPolicy:
+        if raw is None:
+            return collision_policy
+        val = str(raw).strip().lower()
+        if val == "ask":
+            return "ask"
+        if val == "auto_rename":
+            return "auto_rename"
+        raise ValueError(
+            f"Unsupported collision policy {raw!r} (expected 'ask' or 'auto_rename')"
         )
+
+    async def _fs_move(args: dict[str, Any]) -> Any:
+        policy = _resolve_collision(args.get("collision"))
         res = transfer_path(
             Path(str(args["src"])),
             Path(str(args["dst"])),
@@ -347,9 +511,7 @@ def build_default_tool_executors(
         return res.__dict__
 
     async def _fs_copy(args: dict[str, Any]) -> Any:
-        policy: CollisionPolicy = (
-            "auto_rename" if args.get("collision") == "auto_rename" else collision_policy
-        )
+        policy = _resolve_collision(args.get("collision"))
         res = transfer_path(
             Path(str(args["src"])),
             Path(str(args["dst"])),
@@ -377,9 +539,11 @@ def build_default_tool_executors(
     async def _notify(args: dict[str, Any]) -> Any:
         user = str(args["user"])
         text = str(args["text"])
-        if notify_fn is not None:
-            return bool(notify_fn(user, text))
-        return True
+        if notify_fn is None:
+            raise RuntimeError(
+                "notify tool has no delivery transport configured (notify_fn is None)"
+            )
+        return bool(notify_fn(user, text))
 
     return {
         "web.search": _web_search,

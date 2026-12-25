@@ -248,6 +248,7 @@ ActFn = Callable[[Action, int], Awaitable[ResultEnvelope]]
 ProbeFn = Callable[[], Awaitable[ObservationContext]]
 TrajectoryHook = Callable[[TrajectoryEntry], Any]
 EventHook = Callable[[str, dict[str, Any]], None]
+GateScreenshotHook = Callable[[str, int, GateKind], Awaitable[str | None]]
 
 
 class KernelLoop:
@@ -266,6 +267,7 @@ class KernelLoop:
         probe: ProbeFn,
         on_trajectory: TrajectoryHook | None = None,
         on_event: EventHook | None = None,
+        screenshot_on_gate: GateScreenshotHook | None = None,
         poll_interval_s: float = 0.25,
         poll_timeout_s: float = 10.0,
         require_postcondition: bool = False,
@@ -280,6 +282,7 @@ class KernelLoop:
         self._probe = probe
         self._on_trajectory = on_trajectory
         self._on_event = on_event
+        self._screenshot_on_gate = screenshot_on_gate
         self._poll_interval_s = poll_interval_s
         self._poll_timeout_s = poll_timeout_s
         self._require_postcondition = require_postcondition
@@ -488,6 +491,11 @@ class KernelLoop:
                     else "Required safety gate before step execution"
                 )
                 gate_id = f"{run_id}-s{step.step_index}-{gate_kind}"
+                shot_path = (
+                    await self._screenshot_on_gate(run_id, step.step_index, gate_kind)
+                    if self._screenshot_on_gate is not None
+                    else None
+                )
                 self.machine.transition("GATE_WAIT")
                 self._gates.open_gate(
                     GateRequest(
@@ -498,6 +506,7 @@ class KernelLoop:
                         evidence=EvidencePack(
                             compact_state=rendered.text,
                             intended_action=action.model_dump_json(),
+                            screenshot_path=shot_path,
                             diff_summary=step.description,
                             reason=gate_reason,
                         ),

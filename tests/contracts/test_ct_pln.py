@@ -251,3 +251,66 @@ async def test_ct_pln_one_repair_retry_recovers_and_second_failure_raises(tmp_pa
 
     with pytest.raises(PlanValidationError, match="unknown tool 'nope.tool'"):
         await plan_task(router, reg, "find cv again", request_id="rep-2")
+
+
+async def test_ct_pln_blocked_with_empty_missing_capabilities_retries_once(
+    tmp_path: Path,
+) -> None:
+    """CT-PLN #3: BLOCKED with empty missing_capabilities triggers FR-PLN-05 repair retry."""
+    reg = load_tool_registry()
+    ledger = CallLedger(tmp_path / "blocked_retry.db")
+    bad_block = json.dumps(
+        {"status": "BLOCKED", "reason": "Wait, web.search exists.", "missing_capabilities": []}
+    )
+    good_dag = json.dumps(
+        {
+            "status": "OK",
+            "task": "summarize topic",
+            "nodes": [
+                {"id": "s1", "tool": "web.search", "args": {"query": "topic"}, "output": "res"},
+                {
+                    "id": "s2",
+                    "tool": "llm.summarize",
+                    "args": {"text": "$res"},
+                    "after": ["s1"],
+                },
+            ],
+        }
+    )
+    mock = DeterministicMockProvider(
+        [
+            MockStep(content=bad_block),
+            MockStep(content=good_dag),
+            MockStep(content=bad_block),
+            MockStep(content=bad_block),
+        ],
+        provider_id="mock-large",
+        model="mock-planner-v1",
+    )
+    router = ModelRouter(_large_pool_config(), ledger, adapters={"mock-large": mock})
+
+    recovered = await plan_task(router, reg, "summarize topic", request_id="blk-1")
+    assert isinstance(recovered, DagPlan)
+    assert [n.tool for n in recovered.nodes] == ["web.search", "llm.summarize"]
+
+    with pytest.raises(PlanValidationError, match="missing_capabilities"):
+        await plan_task(router, reg, "summarize topic again", request_id="blk-2")
+
+
+def test_ct_pln_catches_bare_ancestor_output_missing_dollar() -> None:
+    """CT-PLN #4: Passing bare 'page_text' instead of '$page_text' is rejected cleanly."""
+    reg = load_tool_registry()
+    plan = DagPlan(
+        task="extract and summarize",
+        nodes=(
+            DagNode(id="s1", tool="browser.extract", args={}, output="page_text"),
+            DagNode(
+                id="s2",
+                tool="llm.summarize",
+                args={"text": "page_text"},
+                after=("s1",),
+            ),
+        ),
+    )
+    errs = validate_dag(plan, reg)
+    assert any("use '$page_text'" in err for err in errs), f"Got {errs}"

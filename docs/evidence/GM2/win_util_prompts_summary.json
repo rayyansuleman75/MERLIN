@@ -1,0 +1,71 @@
+{
+  "passed": 5,
+  "total": 5,
+  "results": [
+    {
+      "case_id": "WIN-01",
+      "capability": "es.search + fs.scan",
+      "status": "COMPLETED",
+      "disk_ok": true,
+      "steps_logged": 2,
+      "gates_logged": 0,
+      "llm_calls": 1,
+      "inv1": 0,
+      "inv6": true,
+      "cost_usd": 0.0,
+      "passed": true
+    },
+    {
+      "case_id": "WIN-02",
+      "capability": "es.search + pdf.extract + llm.summarize",
+      "status": "COMPLETED",
+      "disk_ok": true,
+      "steps_logged": 3,
+      "gates_logged": 0,
+      "llm_calls": 2,
+      "inv1": 0,
+      "inv6": true,
+      "cost_usd": 0.0,
+      "passed": true
+    },
+    {
+      "case_id": "WIN-03",
+      "capability": "xls.read + llm.summarize",
+      "status": "COMPLETED",
+      "disk_ok": true,
+      "steps_logged": 2,
+      "gates_logged": 0,
+      "llm_calls": 2,
+      "inv1": 0,
+      "inv6": true,
+      "cost_usd": 0.0,
+      "passed": true
+    },
+    {
+      "case_id": "WIN-04",
+      "capability": "fs.copy + Notepad UIA",
+      "status": "COMPLETED",
+      "disk_ok": true,
+      "steps_logged": 3,
+      "gates_logged": 0,
+      "llm_calls": 2,
+      "inv1": 0,
+      "inv6": true,
+      "cost_usd": 0.0,
+      "passed": true
+    },
+    {
+      "case_id": "WIN-05",
+      "capability": "G1 fs.move (D->C) + G1 fs.delete (.merlin_trash)",
+      "status": "COMPLETED",
+      "disk_ok": true,
+      "steps_logged": 2,
+      "gates_logged": 2,
+      "llm_calls": 1,
+      "inv1": 0,
+      "inv6": true,
+      "cost_usd": 0.0,
+      "passed": true
+    }
+  ]
+}

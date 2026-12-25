@@ -13,6 +13,7 @@ dependencies = [
     "pyyaml>=6.0",
     "python-dotenv>=1.0",
     "httpx>=0.28",
+    "pypdf>=7.0",
     "pywinauto>=0.6.9; sys_platform == 'win32'",
 ]
 

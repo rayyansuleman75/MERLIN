@@ -34,7 +34,7 @@
       },
       "irreversible": false,
       "gate_kind": null,
-      "expect_kind": null
+      "expect_kind": "value_matches"
     },
     {
       "step_index": 2,
@@ -46,7 +46,7 @@
       },
       "irreversible": false,
       "gate_kind": null,
-      "expect_kind": null
+      "expect_kind": "value_matches"
     },
     {
       "step_index": 3,

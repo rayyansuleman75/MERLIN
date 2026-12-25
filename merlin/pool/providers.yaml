@@ -42,6 +42,8 @@ providers:
     enabled: true
     supports_json_mode: true
     supports_vision: false
+    # Live 429 verified 2026-12-25: Groq free OTPM cap on qwen3.8-27b is 1000.
+    max_output_tokens: 900
     limits:
       rpm: 10
       rpd: 100
@@ -103,6 +105,9 @@ providers:
     enabled: true
     supports_json_mode: true
     supports_vision: false
+    # Fail fast on slow/empty overflow responses (observed 128.9 s stall on 2026-12-25).
+    timeout_s: 20.0
+    http_retries: 0
     limits:
       rpm: 20
       rpd: 50

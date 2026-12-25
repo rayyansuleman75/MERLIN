@@ -318,6 +318,10 @@ class WebActuator:
     async def click(self, action: ClickAction) -> dict[str, Any]:
         page = await self._get_page()
         locator = await self._locate_element(page, action.n)
+        if not await locator.is_visible():
+            # Restore CSS :hover on parent row (e.g. after terminal G1 prompt took focus).
+            with contextlib.suppress(PlaywrightError, PlaywrightTimeoutError):
+                await locator.locator("xpath=..").hover(timeout=2000.0)
         await locator.click()
         return {"clicked_n": action.n}
 
@@ -328,16 +332,39 @@ class WebActuator:
                 "domcontentloaded", timeout=DEFAULT_ENTER_NAV_TIMEOUT_MS
             )
 
+    async def _read_locator_value(self, locator: Locator) -> str:
+        tag = str(await locator.evaluate("el => el.tagName.toUpperCase()"))
+        if tag in ("INPUT", "TEXTAREA", "SELECT"):
+            return str(await locator.input_value())
+        return str(await locator.inner_text())
+
+    async def _is_password_input(self, locator: Locator) -> bool:
+        return bool(
+            await locator.evaluate(
+                "el => (el.tagName || '').toUpperCase() === 'INPUT' && "
+                "((el.getAttribute('type') || '').toLowerCase() === 'password')"
+            )
+        )
+
     async def type(self, action: TypeAction) -> dict[str, Any]:
         page = await self._get_page()
         locator = await self._locate_element(page, action.n)
         if action.clear:
             await locator.fill("")
         await locator.fill(action.text)
+        is_password = await self._is_password_input(locator)
+        read_back = await self._read_locator_value(locator)
+        read_back_matched = read_back == action.text
         if action.press_enter:
             await locator.press("Enter")
             await self._settle_after_enter(page)
-        return {"typed_n": action.n, "length": len(action.text)}
+        return {
+            "typed_n": action.n,
+            "length": len(action.text),
+            "read_back_value": "***" if is_password else read_back,
+            "read_back_matched": read_back_matched,
+            "is_password": is_password,
+        }
 
     async def select(self, action: SelectAction) -> dict[str, Any]:
         page = await self._get_page()
@@ -364,11 +391,7 @@ class WebActuator:
     async def read(self, action: ReadAction) -> dict[str, Any]:
         page = await self._get_page()
         locator = await self._locate_element(page, action.n)
-        tag = str(await locator.evaluate("el => el.tagName.toUpperCase()"))
-        if tag in ("INPUT", "TEXTAREA", "SELECT"):
-            val = await locator.input_value()
-        else:
-            val = await locator.inner_text()
+        val = await self._read_locator_value(locator)
         return {"read_n": action.n, "value": val}
 
     async def scroll_into_view(self, action: ScrollIntoViewAction) -> dict[str, Any]:
@@ -442,7 +465,21 @@ class WebActuator:
         if cap < 1:
             raise ValueError("max_chars must be >= 1")
         page = await self._get_page()
-        raw: dict[str, Any] = await page.evaluate(_JS_EXTRACT_TEXT, [selector, cap])
+        with contextlib.suppress(PlaywrightTimeoutError):
+            await page.wait_for_load_state(
+                "domcontentloaded", timeout=DEFAULT_ENTER_NAV_TIMEOUT_MS
+            )
+        raw: dict[str, Any]
+        try:
+            raw = await page.evaluate(_JS_EXTRACT_TEXT, [selector, cap])
+        except PlaywrightError as exc:
+            if "Execution context was destroyed" not in str(exc):
+                raise
+            with contextlib.suppress(PlaywrightTimeoutError):
+                await page.wait_for_load_state(
+                    "domcontentloaded", timeout=DEFAULT_ENTER_NAV_TIMEOUT_MS
+                )
+            raw = await page.evaluate(_JS_EXTRACT_TEXT, [selector, cap])
         if not bool(raw.get("found", False)):
             raise LookupError(f"extract_text selector not found: {selector!r}")
         text = str(raw["text"])

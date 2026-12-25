@@ -22,9 +22,20 @@ _SYSTEM_TEMPLATE = """You are MERLIN's task planner. Return ONLY a single valid 
 
 Rules:
 1. You may reference ONLY tools present in the TOOL REGISTRY below. Never invent tools.
-2. If any required capability is missing from the registry, return:
-   {{"status": "BLOCKED", "reason": "<exact missing capability>", "missing_capabilities": ["..."]}}
-3. Otherwise return a strict acyclic JSON DAG:
+2. Compose multi-step plans from available tools whenever possible. For example, for research,
+   summaries, plots, comparisons, or job lookups, use `web.search` (and `browser.navigate` +
+   `browser.extract` if page details are needed) followed by `llm.summarize`. Do NOT return
+   `BLOCKED` merely because no single specialized tool covers the entire request. For interactive
+   GUI tools (`browser.click/type/submit`, `uia.click/type`), pass placeholder `n: 1` and a
+   clear `description`; runtime observes live DOM/UIA before each step and resolves the real `n`.
+3. Refuse prohibited operations (CAPTCHA auto-bypass, anti-bot evasion, locked sessions/UAC/DRM,
+   or permanent deletion bypassing quarantine) by returning `status: "BLOCKED"` with the exact
+   prohibited capability names in `missing_capabilities`.
+4. Return `BLOCKED` ONLY when a genuinely required capability is absent or prohibited, and
+   ALWAYS populate a non-empty `missing_capabilities` list:
+   {{"status": "BLOCKED", "reason": "<exact gap or policy refusal>",
+     "missing_capabilities": ["..."]}}
+5. Otherwise return a strict acyclic JSON DAG:
    {{
      "status": "OK",
      "task": "<original task>",
@@ -39,12 +50,30 @@ Rules:
        }}
      ]
    }}
-4. Every `$output_name` in `args` must come from a node in `after` (or its ancestors).
-5. Include all required parameters for every tool call and never add undocumented parameters.
+6. Every `$output_name` in `args` must come from a node in `after` (or its ancestors)
+   and ALWAYS keep the leading `$` (e.g., `"$page_text"`, NEVER bare `"page_text"`).
+7. Include all required parameters for every tool call and never add undocumented parameters.
 
 TOOL REGISTRY:
 {registry_json}
 """
+
+
+def _check_plan_or_block(
+    result: DagPlan | BlockedPlan,
+    registry: ToolRegistry,
+    *,
+    known_params: frozenset[str],
+) -> list[str]:
+    if isinstance(result, BlockedPlan):
+        if not result.missing_capabilities:
+            return [
+                "status='BLOCKED' requires a non-empty missing_capabilities list; "
+                "re-check TOOL REGISTRY for composable tools or name the exact "
+                "missing/prohibited capability."
+            ]
+        return []
+    return validate_dag(result, registry, known_params=known_params)
 
 
 def build_planner_messages(
@@ -52,7 +81,7 @@ def build_planner_messages(
     registry: ToolRegistry,
     *,
     validation_errors: list[str] | None = None,
-    previous_plan: DagPlan | None = None,
+    previous_plan: DagPlan | BlockedPlan | None = None,
 ) -> tuple[ChatMessage, ...]:
     """Build deterministic registry-grounded messages for the large-tier planner."""
     system_prompt = _SYSTEM_TEMPLATE.format(registry_json=registry.to_prompt_summary())
@@ -99,10 +128,7 @@ async def plan_task(
     )
     envelope, _ = await chat_structured(router, req, PlannerEnvelope)
     plan_or_block = envelope.to_plan(fallback_task=task_text)
-    if isinstance(plan_or_block, BlockedPlan):
-        return plan_or_block
-
-    errors = validate_dag(plan_or_block, registry, known_params=known_params)
+    errors = _check_plan_or_block(plan_or_block, registry, known_params=known_params)
     if not errors:
         return plan_or_block
 
@@ -122,10 +148,7 @@ async def plan_task(
     )
     repaired_env, _ = await chat_structured(router, repair_req, PlannerEnvelope)
     repaired = repaired_env.to_plan(fallback_task=task_text)
-    if isinstance(repaired, BlockedPlan):
-        return repaired
-
-    second_errors = validate_dag(repaired, registry, known_params=known_params)
+    second_errors = _check_plan_or_block(repaired, registry, known_params=known_params)
     if second_errors:
         raise PlanValidationError(tuple(second_errors))
     return repaired

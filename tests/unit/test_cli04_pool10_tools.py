@@ -12,13 +12,18 @@ from typing import Any
 import httpx
 import pytest
 
+from merlin.adapters.action.fsops import CollisionError
 from merlin.adapters.tools.executors import (
+    SearchBackendError,
+    SearchFallbackError,
     ToolDependencyError,
     build_default_tool_executors,
     http_download,
     llm_summarize,
     pdf_extract,
     pptx_build,
+    search_tavily,
+    search_wikipedia,
     web_search,
     xls_read,
     xls_write,
@@ -248,11 +253,41 @@ async def test_tools_executors_and_parallel_scheduler_integration(tmp_path: Path
     xls_write(csv_path, [{"name": "Alice", "score": "10"}])
     assert xls_read(csv_path) == [{"name": "Alice", "score": "10"}]
 
-    # Optional packages raise explicit ToolDependencyError if absent
+    # pypdf is declared in pyproject.toml: verify real PDF extraction end-to-end
+    stream = b"BT /F1 12 Tf 72 720 Td (MERLIN PDF OK) Tj ET"
+    pdf_objs = [
+        b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+        b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
+        (
+            b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+            b"/Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>\nendobj\n"
+        ),
+        (
+            f"4 0 obj\n<< /Length {len(stream)} >>\nstream\n".encode("ascii")
+            + stream
+            + b"\nendstream\nendobj\n"
+        ),
+        b"5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n",
+    ]
+    pdf_buf = bytearray(b"%PDF-1.4\n")
+    pdf_offs = [0]
+    for obj in pdf_objs:
+        pdf_offs.append(len(pdf_buf))
+        pdf_buf.extend(obj)
+    xref_pos = len(pdf_buf)
+    pdf_buf.extend(f"xref\n0 {len(pdf_offs)}\n".encode("ascii"))
+    pdf_buf.extend(b"0000000000 65535 f \n")
+    for off in pdf_offs[1:]:
+        pdf_buf.extend(f"{off:010d} 00000 n \n".encode("ascii"))
+    pdf_buf.extend(
+        (
+            f"trailer\n<< /Size {len(pdf_offs)} /Root 1 0 R >>\n"
+            f"startxref\n{xref_pos}\n%%EOF\n"
+        ).encode("ascii")
+    )
     dummy_pdf = tmp_path / "sample.pdf"
-    dummy_pdf.write_bytes(b"%PDF-1.4")
-    with contextlib.suppress(ToolDependencyError):
-        pdf_extract(dummy_pdf)
+    dummy_pdf.write_bytes(bytes(pdf_buf))
+    assert "MERLIN PDF OK" in pdf_extract(dummy_pdf)
     with contextlib.suppress(ToolDependencyError):
         pptx_build({"title": "Deck", "slides": []}, tmp_path / "deck.pptx")
 
@@ -290,3 +325,98 @@ async def test_tools_executors_and_parallel_scheduler_integration(tmp_path: Path
     )
     assert len(rep.outcomes) == 3
     assert notified == [("op", "done")]
+
+
+async def test_tavily_wikipedia_search_grounding_collision_and_notify(tmp_path: Path) -> None:
+    seen_auth: list[str] = []
+
+    def _tavily_ok(req: httpx.Request) -> httpx.Response:
+        seen_auth.append(req.headers.get("authorization", ""))
+        body = json.loads(req.content.decode("utf-8"))
+        assert body["search_depth"] == "basic"
+        return httpx.Response(
+            200,
+            json={
+                "results": [
+                    {
+                        "title": "Result 1",
+                        "url": "https://example.org/1",
+                        "content": "Exact snippet fact.",
+                    }
+                ]
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_tavily_ok)) as client:
+        hits = await search_tavily("merlin", 3, api_key="tvly-test", client=client)
+    assert seen_auth == ["Bearer tvly-test"]
+    assert hits == [
+        {
+            "title": "Result 1",
+            "url": "https://example.org/1",
+            "snippet": "Exact snippet fact.",
+            "source": "tavily",
+        }
+    ]
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _r: httpx.Response(401))
+    ) as client:
+        with pytest.raises(SearchBackendError, match="401"):
+            await search_tavily("merlin", 2, api_key="bad", client=client)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _r: httpx.Response(429))
+    ) as client:
+        with pytest.raises(SearchFallbackError, match="429"):
+            await search_tavily("merlin", 2, api_key="tvly-test", client=client)
+
+    def _wiki_ok(req: httpx.Request) -> httpx.Response:
+        assert "MERLIN-Agent" in req.headers.get("user-agent", "")
+        return httpx.Response(
+            200,
+            json={
+                "query": {
+                    "search": [
+                        {
+                            "title": "Solo Leveling",
+                            "pageid": 12345,
+                            "snippet": "<span class='searchmatch'>Web novel</span> &amp; manhwa.",
+                        }
+                    ]
+                }
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_wiki_ok)) as client:
+        whits = await search_wikipedia("Solo Leveling", 2, client=client)
+    assert whits == [
+        {
+            "title": "Solo Leveling",
+            "url": "https://en.wikipedia.org/?curid=12345",
+            "snippet": "Web novel & manhwa.",
+            "source": "wikipedia",
+        }
+    ]
+
+    # Empty container inputs refused before touching ModelRouter
+    router = _mock_router(tmp_path / "ground.db", "Grounded summary.")
+    execs = build_default_tool_executors(router=router, collision_policy="auto_rename")
+    with pytest.raises(ValueError, match="empty input"):
+        await execs["llm.summarize"]({"text": []})
+    with pytest.raises(ValueError, match="empty input"):
+        await execs["llm.summarize"]({"text": "{}"})
+    with pytest.raises(ValueError, match="empty input"):
+        await llm_summarize(router, "   ")
+
+    # notify refuses to fake success when notify_fn is absent
+    with pytest.raises(RuntimeError, match="notify_fn is None"):
+        await execs["notify"]({"user": "op", "text": "hi"})
+
+    # collision='ask' overrides default auto_rename and raises on existing destination
+    src = tmp_path / "src.txt"
+    dst = tmp_path / "dst.txt"
+    src.write_text("a", encoding="utf-8")
+    dst.write_text("b", encoding="utf-8")
+    with pytest.raises(CollisionError):
+        await execs["fs.copy"]({"src": str(src), "dst": str(dst), "collision": "ask"})

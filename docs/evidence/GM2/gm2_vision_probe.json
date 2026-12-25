@@ -1,0 +1,55 @@
+{
+  "tier": "vision",
+  "reason": "tree_quality_none;ocr_empty",
+  "elapsed_ms": 3969.49,
+  "element_count": 3,
+  "elements": [
+    {
+      "role": "button",
+      "label": "Record",
+      "bounds": [
+        63,
+        287,
+        698,
+        497
+      ]
+    },
+    {
+      "role": "button",
+      "label": "Play",
+      "bounds": [
+        287,
+        405,
+        698,
+        594
+      ]
+    },
+    {
+      "role": "button",
+      "label": "Stop",
+      "bounds": [
+        510,
+        750,
+        698,
+        938
+      ]
+    }
+  ],
+  "egress_rows": 1,
+  "egress_missing_reason": 0,
+  "archived_artifact": "artifacts\\audit\\gm2-vision-probe\\20261225T145812Z_74648653_tier3_tree_quality_none_ocr_empty.png",
+  "provider": "gemini-vision",
+  "model": "gemini-3.5-flash-lite",
+  "total_cost_usd": 0.0,
+  "ledger_calls": [
+    {
+      "provider": "gemini-vision",
+      "model": "gemini-3.5-flash-lite",
+      "role": "vision",
+      "status": "ok",
+      "tokens": 1339,
+      "latency_ms": 3160.27,
+      "error_type": null
+    }
+  ]
+}

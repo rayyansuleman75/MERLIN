@@ -23,11 +23,22 @@
     },
     {
       "step_index": 1,
+      "description": "Extract repository metadata text",
+      "tool": "browser.extract",
+      "args": {
+        "max_chars": 2000
+      },
+      "irreversible": false,
+      "gate_kind": null,
+      "expect_kind": null
+    },
+    {
+      "step_index": 2,
       "description": "Write CSV",
       "tool": "xls.write",
       "args": {
         "file_path": "$row.out_csv",
-        "rows": []
+        "rows": "$row.rows"
       },
       "irreversible": false,
       "gate_kind": null,

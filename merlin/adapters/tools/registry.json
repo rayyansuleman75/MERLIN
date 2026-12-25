@@ -211,7 +211,7 @@
       "description": "Scroll the currently open web page up, down, left, or right.",
       "params": {
         "direction": {"type": "str", "required": false, "description": "down, up, left, or right (default down)."},
-        "amount": {"type": "int", "required": false, "description": "Scroll step count >= 1."}
+        "amount": {"type": "int", "required": false, "description": "Number of 500px scroll steps (typically 1 to 5; NOT pixels)."}
       },
       "returns": "dict",
       "irreversible": false,
@@ -229,7 +229,7 @@
     },
     {
       "name": "uia.focus",
-      "description": "Locate and target a desktop application window by title pattern.",
+      "description": "Locate and focus a desktop application window by title pattern (launches it if not yet running).",
       "params": {
         "window_title": {"type": "str", "required": true, "description": "Window title regex."}
       },
