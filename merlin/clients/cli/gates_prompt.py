@@ -29,6 +29,14 @@ def render_gate_evidence(request: GateRequest, stream: TextIO) -> None:
         stream.write(f"  Manifest       : {json.dumps(ev.manifest, sort_keys=True)}\n")
     if ev.candidates:
         stream.write(f"  Candidates     : {len(ev.candidates)} item(s)\n")
+        for idx, cand in enumerate(ev.candidates, start=1):
+            label = cand.get("path") or cand.get("question") or cand.get("label") or str(cand)
+            extra = (
+                f" (count={cand['count']}, size={cand['size_bytes']})"
+                if "count" in cand and "size_bytes" in cand
+                else ""
+            )
+            stream.write(f"    [{idx}] {label}{extra}\n")
     if ev.compact_state:
         stream.write(f"--- Compact State ---\n{ev.compact_state}\n")
     stream.write("=" * 64 + "\n")
@@ -45,6 +53,86 @@ def prompt_gate_decision_sync(
     """Prompt human operator for approve / edit / abort. Never auto-approves (INV-4)."""
     out = stream if stream is not None else sys.stdout
     render_gate_evidence(request, out)
+
+    if request.kind == "G5":
+        while True:
+            try:
+                ans = input_fn("Enter CAPTCHA answer (or 'abort' to cancel): ").strip()
+            except EOFError:
+                out.write("Input closed — gate remains parked in GATE_WAIT (INV-4).\n")
+                out.flush()
+                return None
+            if ans.lower() in ("x", "abort"):
+                return GateDecision(
+                    gate_id=request.gate_id,
+                    outcome="abort",
+                    decided_by=decided_by,
+                    channel="cli",
+                    note="Operator aborted G5 CAPTCHA gate",
+                )
+            if ans:
+                return GateDecision(
+                    gate_id=request.gate_id,
+                    outcome="edit",
+                    decided_by=decided_by,
+                    channel="cli",
+                    edited_action={"captcha_answer": ans},
+                )
+            out.write("CAPTCHA answer cannot be empty. Enter answer or 'abort'.\n")
+            out.flush()
+
+    if request.kind == "G3" and request.evidence.candidates:
+        cands = request.evidence.candidates
+        has_paths = any("path" in c for c in cands)
+
+        while True:
+            try:
+                if has_paths:
+                    prompt_label = (
+                        f"Select candidate [1-{len(cands)}] (or 'x' abort): "
+                    )
+                else:
+                    prompt_label = (
+                        "Enter clarification answer (or 'x' abort): "
+                    )
+                pick = input_fn(prompt_label).strip()
+            except EOFError:
+                out.write("Input closed — gate remains parked in GATE_WAIT (INV-4).\n")
+                out.flush()
+                return None
+            if pick.lower() in ("x", "abort"):
+                return GateDecision(
+                    gate_id=request.gate_id,
+                    outcome="abort",
+                    decided_by=decided_by,
+                    channel="cli",
+                    note="Operator aborted G3 gate",
+                )
+            if has_paths:
+                if pick.isdigit() and 1 <= int(pick) <= len(cands):
+                    chosen = cands[int(pick) - 1]
+                    return GateDecision(
+                        gate_id=request.gate_id,
+                        outcome="edit",
+                        decided_by=decided_by,
+                        channel="cli",
+                        edited_action={"selected_path": str(chosen["path"])},
+                    )
+                out.write(
+                    f"Invalid selection. Enter a number in [1-{len(cands)}] or 'x' to abort.\n"
+                )
+                out.flush()
+                continue
+            if pick:
+                return GateDecision(
+                    gate_id=request.gate_id,
+                    outcome="approve",
+                    decided_by=decided_by,
+                    channel="cli",
+                    note=pick,
+                )
+            out.write("Input cannot be empty. Please enter your choice or 'x'.\n")
+            out.flush()
 
     while True:
         try:
@@ -120,5 +208,10 @@ async def run_gate_prompt_loop(
                 input_fn=input_fn,
             )
             if decision is not None:
-                gate_queue.submit_decision(decision)
+                try:
+                    gate_queue.submit_decision(decision)
+                except Exception as exc:
+                    err_out = stream if stream is not None else sys.stderr
+                    err_out.write(f"\n[GATE ERROR] Failed to submit decision: {exc}\n")
+                    err_out.flush()
         await asyncio.sleep(poll_s)

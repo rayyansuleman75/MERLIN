@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import re
 import time
@@ -39,6 +40,8 @@ from merlin.core.dsl import (
 logger = logging.getLogger(__name__)
 
 DEFAULT_DOWNLOADS_DIR = Path("artifacts") / "downloads"
+DEFAULT_ENTER_SETTLE_S = 0.2
+DEFAULT_ENTER_NAV_TIMEOUT_MS = 5000.0
 _LOAD_STATES: frozenset[str] = frozenset({"domcontentloaded", "load", "networkidle"})
 
 _KEY_ALIASES: dict[str, str] = {
@@ -318,6 +321,13 @@ class WebActuator:
         await locator.click()
         return {"clicked_n": action.n}
 
+    async def _settle_after_enter(self, page: Page) -> None:
+        await asyncio.sleep(DEFAULT_ENTER_SETTLE_S)
+        with contextlib.suppress(PlaywrightTimeoutError):
+            await page.wait_for_load_state(
+                "domcontentloaded", timeout=DEFAULT_ENTER_NAV_TIMEOUT_MS
+            )
+
     async def type(self, action: TypeAction) -> dict[str, Any]:
         page = await self._get_page()
         locator = await self._locate_element(page, action.n)
@@ -326,6 +336,7 @@ class WebActuator:
         await locator.fill(action.text)
         if action.press_enter:
             await locator.press("Enter")
+            await self._settle_after_enter(page)
         return {"typed_n": action.n, "length": len(action.text)}
 
     async def select(self, action: SelectAction) -> dict[str, Any]:
@@ -388,11 +399,18 @@ class WebActuator:
         }
 
     async def press(self, action: PressAction) -> dict[str, Any]:
-        """Press a normalized keyboard key or shortcut on the active page."""
+        """Press a normalized keyboard key or shortcut, settling if Enter triggers navigation."""
         page = await self._get_page()
+        before_url = page.url
         pw_key = normalize_playwright_key(action.key)
         await page.keyboard.press(pw_key)
-        return {"pressed": pw_key}
+        if pw_key == "Enter":
+            await self._settle_after_enter(page)
+        return {
+            "pressed": pw_key,
+            "url": page.url,
+            "navigated": page.url != before_url,
+        }
 
     async def go_back(self, *, timeout_s: float = 10.0) -> dict[str, Any]:
         """Navigate back one entry in browser history (supports MPA and SPA history)."""
