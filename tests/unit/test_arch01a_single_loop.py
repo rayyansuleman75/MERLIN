@@ -192,8 +192,8 @@ async def test_irreversible_step_never_auto_retries_after_single_gate_approval(
             latency_ms=1.0,
         )
 
-    runtime.capture_gate_screenshot = _no_shot  # type: ignore[method-assign]
-    runtime.act = _fail_act  # type: ignore[method-assign]
+    runtime.capture_gate_screenshot = _no_shot  # type: ignore[assignment, method-assign]
+    runtime.act = _fail_act  # type: ignore[assignment, method-assign]
 
     def _on_event(ev: str, payload: dict[str, Any]) -> None:
         events.append((ev, payload))
@@ -290,8 +290,8 @@ async def test_expand_substep_records_trajectory_with_monotonic_step_indices(
         )
 
     runtime.perceive = _fake_perceive  # type: ignore[method-assign]
-    runtime.decide = _fake_decide  # type: ignore[method-assign]
-    runtime.act = _fake_act  # type: ignore[method-assign]
+    runtime.decide = _fake_decide  # type: ignore[assignment, method-assign]
+    runtime.act = _fake_act  # type: ignore[assignment, method-assign]
 
     dag = DagPlan(
         task="filter men",
