@@ -15,8 +15,15 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from merlin.core.audit import AuditStore
 from merlin.core.compact import CompactPageState, RenderedCompactState, render_compact_state
-from merlin.core.dsl import Action, GateKind, ResultEnvelope, TypeAction, parse_action
-from merlin.core.gates import EvidencePack, GateQueue, GateRequest
+from merlin.core.dsl import (
+    Action,
+    AskUserAction,
+    GateKind,
+    ResultEnvelope,
+    TypeAction,
+    parse_action,
+)
+from merlin.core.gates import EvidencePack, GateQueue, GateRequest, build_g3_request
 from merlin.core.kill_switch import KillSwitch
 from merlin.core.verify import (
     DEFAULT_POLL_INTERVAL_S,
@@ -636,23 +643,134 @@ class KernelLoop:
         is_gui_or_fs: bool = True,
         on_after_attempt: Callable[[Action | None, ResultEnvelope], None] | None = None,
         is_sensitive_action: StepSensitiveFn | None = None,
+        gate_sensitive: bool = False,
     ) -> StepOutcome:
         """Execute one step via the canonical gate -> VER-03 ladder -> audit/traj/ckpt path."""
         if self._kill.is_triggered():
             reason = self._kill.info.reason if self._kill.info is not None else "halted"
             return StepOutcome(status="HALTED", action=action, error=reason)
 
-        is_sensitive = (
+        is_sensitive = gate_sensitive or (
             is_sensitive_action(action)
             if (action is not None and is_sensitive_action is not None)
             else False
         )
+        gate_id: str | None = None
+        if isinstance(action, AskUserAction):
+            gate_id = f"{run_id}-s{step_index}-G3"
+            shot_path = (
+                await self._screenshot_on_gate(run_id, step_index, "G3")
+                if self._screenshot_on_gate is not None
+                else None
+            )
+            eff_reason = gate_reason_override or "Operator input required to continue (G3)"
+            self.machine.transition("GATE_WAIT")
+            self._gates.open_gate(
+                build_g3_request(
+                    gate_id=gate_id,
+                    run_id=run_id,
+                    step_index=step_index,
+                    intended_action=intended_action_json,
+                    question=action.question,
+                    options=action.options,
+                    compact_state=compact_state,
+                    screenshot_path=shot_path,
+                    sensitive=is_sensitive,
+                    reason=eff_reason,
+                )
+            )
+            self._emit("gate_wait", {"run_id": run_id, "gate_id": gate_id, "kind": "G3"})
+            decision = await self._gates.wait_for_decision(gate_id)
+            if decision.outcome == "abort":
+                return StepOutcome(
+                    status="ABORTED",
+                    action=action,
+                    gate_id=gate_id,
+                    error=f"Operator aborted gate {gate_id}.",
+                )
+            if self._kill.is_triggered():
+                reason = self._kill.info.reason if self._kill.info is not None else "halted"
+                return StepOutcome(
+                    status="HALTED",
+                    action=action,
+                    gate_id=gate_id,
+                    error=reason,
+                )
+            self.machine.transition("EXECUTING")
+            self.machine.transition("VERIFYING")
+
+            if is_sensitive:
+                persisted_answer = "***"
+            else:
+                persisted_answer = decision.note
+                if (
+                    decision.outcome == "edit"
+                    and isinstance(decision.edited_action, dict)
+                    and isinstance(decision.edited_action.get("answer"), str)
+                ):
+                    persisted_answer = decision.edited_action["answer"]
+
+            ask_result = ResultEnvelope(
+                action_id=f"{run_id}-s{step_index}",
+                verb="ask_user",
+                success=True,
+                output={
+                    "answer": persisted_answer,
+                    "is_password": is_sensitive,
+                    "sensitive": is_sensitive,
+                },
+                latency_ms=0.0,
+            )
+            if on_after_attempt is not None:
+                on_after_attempt(action, ask_result)
+            ask_verify = VerificationResult(
+                passed=True,
+                kind="ask_user",
+                reason="operator provided G3 clarification",
+            )
+            self._audit.append_step(
+                run_id=run_id,
+                step_index=step_index,
+                compact_state=compact_state,
+                action_json=intended_action_json,
+                result_json=ask_result.model_dump_json(),
+                verify_json=ask_verify.model_dump_json(),
+                irreversible=False,
+                gate_id=gate_id,
+            )
+            if self._on_trajectory is not None:
+                self._on_trajectory(
+                    TrajectoryEntry(
+                        run_id=run_id,
+                        step_index=step_index,
+                        compact_state=compact_state,
+                        action_json=intended_action_json,
+                        verify_passed=True,
+                        verify_reason=ask_verify.reason,
+                        gate_id=gate_id,
+                    )
+                )
+            self._checkpoints.save(
+                run_id=run_id,
+                last_verified_step_index=step_index,
+                completed_steps=(*prior_completed, step_index),
+                state="VERIFYING",
+                reason=f"step {step_index} verified",
+            )
+            self._emit("step_verified", {"run_id": run_id, "step_index": step_index})
+            return StepOutcome(
+                status="VERIFIED",
+                action=action,
+                result=ask_result,
+                verify=ask_verify,
+                gate_id=gate_id,
+            )
+
         needs_unverified_gate = (
             self._require_postcondition
             and is_gui_or_fs
             and requires_unverifiable_confirmation(expect, irreversible=irreversible)
         )
-        gate_id: str | None = None
         if irreversible or gate_kind is not None or needs_unverified_gate:
             eff_kind: GateKind = gate_kind or "G1"
             eff_reason = gate_reason_override or (

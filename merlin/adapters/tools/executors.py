@@ -13,7 +13,7 @@ import re
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 import httpx
 
@@ -34,6 +34,7 @@ DEFAULT_GROUNDED_INSTRUCTION = (
 )
 
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
+_PAGINATED_PATH_RE = re.compile(r"/page/(\d+)/?(?:$|\?|#)", re.IGNORECASE)
 
 ToolFn = Callable[[dict[str, Any]], Awaitable[Any]]
 SearchFn = Callable[[str, int], Awaitable[list[dict[str, str]]]]
@@ -251,6 +252,16 @@ async def _default_web_search(query: str, limit: int) -> list[dict[str, str]]:
     return await search_wikipedia(query, limit)
 
 
+def _is_deep_paginated_url(url: str) -> bool:
+    """Return True for page>=2 pagination URLs (query ?page=N or path /page/N)."""
+    parsed = urlparse(url)
+    for val in parse_qs(parsed.query).get("page", ()):
+        if val.isdigit() and int(val) >= 2:
+            return True
+    match = _PAGINATED_PATH_RE.search(parsed.path)
+    return match is not None and int(match.group(1)) >= 2
+
+
 async def web_search(
     query: str,
     *,
@@ -263,7 +274,8 @@ async def web_search(
     if limit < 1:
         raise ValueError("web.search limit must be >= 1")
     fn = search_fn if search_fn is not None else _default_web_search
-    return await fn(clean, limit)
+    results = await fn(clean, limit)
+    return sorted(results, key=lambda r: _is_deep_paginated_url(r.get("url", "")))
 
 
 def _is_effectively_empty(raw: Any) -> bool:

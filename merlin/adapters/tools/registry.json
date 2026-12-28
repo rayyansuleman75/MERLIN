@@ -38,7 +38,7 @@
       "description": "Summarize, extract, or compare text via the model pool.",
       "params": {
         "text": {"type": "str", "required": true, "description": "Source text to analyze."},
-        "instruction": {"type": "str", "required": false, "description": "Guidance prompt."}
+        "instruction": {"type": "str", "required": false, "description": "Guidance prompt. When output feeds xls.write, explicitly instruct: return ONLY a raw JSON array of objects (no CSV, no markdown prose)."}
       },
       "returns": "str",
       "irreversible": false,

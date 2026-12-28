@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import getpass
 import json
 import sys
 from collections.abc import Callable
@@ -10,6 +11,19 @@ from typing import TextIO
 
 from merlin.core.dsl import DslParseError, parse_action
 from merlin.core.gates import GateDecision, GateQueue, GateRequest
+
+_BINARY_OPTION_PAIRS: frozenset[frozenset[str]] = frozenset(
+    {
+        frozenset({"yes", "no"}),
+        frozenset({"check", "uncheck"}),
+        frozenset({"checked", "unchecked"}),
+        frozenset({"on", "off"}),
+        frozenset({"enable", "disable"}),
+        frozenset({"enabled", "disabled"}),
+        frozenset({"true", "false"}),
+        frozenset({"agree", "decline"}),
+    }
+)
 
 
 def render_gate_evidence(request: GateRequest, stream: TextIO) -> None:
@@ -81,21 +95,56 @@ def prompt_gate_decision_sync(
             out.write("CAPTCHA answer cannot be empty. Enter answer or 'abort'.\n")
             out.flush()
 
-    if request.kind == "G3" and request.evidence.candidates:
+    if request.kind == "G3":
         cands = request.evidence.candidates
         has_paths = any("path" in c for c in cands)
+        has_options = (
+            bool(cands)
+            and not has_paths
+            and all("label" in c and "question" not in c for c in cands)
+        )
+        option_pair = (
+            frozenset(str(c["label"]).strip().lower() for c in cands)
+            if has_options and len(cands) == 2
+            else frozenset()
+        )
+        is_binary = option_pair in _BINARY_OPTION_PAIRS
+        is_sensitive = request.evidence.sensitive
+        reader: Callable[[str], str] = (
+            getpass.getpass if (is_sensitive and input_fn is input) else input_fn
+        )
+
+        if not has_paths and request.evidence.diff_summary:
+            out.write("[G3 CLARIFICATION REQUIRED]\n")
+            out.write(f"  Question: {request.evidence.diff_summary}\n")
+            if is_binary:
+                out.write(f"  Options: {cands[0]['label']} / {cands[1]['label']}\n")
+            elif has_options:
+                for idx, cand in enumerate(cands, start=1):
+                    out.write(f"  [{idx}] {cand['label']}\n")
+            out.flush()
 
         while True:
             try:
                 if has_paths:
+                    prompt_label = f"Select candidate [1-{len(cands)}] (or 'x' abort): "
+                elif is_sensitive:
+                    prompt_label = "Enter sensitive value (input hidden, or 'x' abort): "
+                elif is_binary:
                     prompt_label = (
-                        f"Select candidate [1-{len(cands)}] (or 'x' abort): "
+                        f"Enter ({cands[0]['label']} / {cands[1]['label']}) (or 'x' abort): "
+                    )
+                elif has_options:
+                    prompt_label = (
+                        f"Select option [1-{len(cands)}] or exact label (or 'x' abort): "
+                    )
+                elif not cands:
+                    prompt_label = (
+                        "Enter answer, '/ai <instruction>' to draft, or 'x' abort: "
                     )
                 else:
-                    prompt_label = (
-                        "Enter clarification answer (or 'x' abort): "
-                    )
-                pick = input_fn(prompt_label).strip()
+                    prompt_label = "Enter clarification answer (or 'x' abort): "
+                pick = reader(prompt_label).strip()
             except EOFError:
                 out.write("Input closed — gate remains parked in GATE_WAIT (INV-4).\n")
                 out.flush()
@@ -124,12 +173,76 @@ def prompt_gate_decision_sync(
                 out.flush()
                 continue
             if pick:
+                if is_sensitive and pick.lower().startswith("/ai"):
+                    out.write("AI draft is disabled on sensitive/password fields (SEC-1).\n")
+                    out.flush()
+                    continue
+                if not has_paths and not cands and not is_sensitive and pick.lower() == "/ai":
+                    out.write(
+                        "Provide an instruction after '/ai ', e.g. "
+                        "'/ai write a 3-sentence summary from the current task'.\n"
+                    )
+                    out.flush()
+                    continue
+                if is_binary:
+                    pick_lower = pick.lower()
+                    if pick_lower == "y" and option_pair == frozenset({"yes", "no"}):
+                        resolved = next(
+                            str(c["label"])
+                            for c in cands
+                            if str(c["label"]).strip().lower() == "yes"
+                        )
+                    elif pick_lower == "n" and option_pair == frozenset({"yes", "no"}):
+                        resolved = next(
+                            str(c["label"])
+                            for c in cands
+                            if str(c["label"]).strip().lower() == "no"
+                        )
+                    else:
+                        bin_match = next(
+                            (
+                                str(c["label"])
+                                for c in cands
+                                if str(c["label"]).strip().lower() == pick_lower
+                            ),
+                            None,
+                        )
+                        if bin_match is None:
+                            out.write(
+                                f"Invalid choice {pick!r}. Enter '{cands[0]['label']}', "
+                                f"'{cands[1]['label']}', or 'x' to abort.\n"
+                            )
+                            out.flush()
+                            continue
+                        resolved = bin_match
+                elif has_options:
+                    if pick.isdigit() and 1 <= int(pick) <= len(cands):
+                        resolved = str(cands[int(pick) - 1]["label"])
+                    else:
+                        label_match = next(
+                            (
+                                str(c["label"])
+                                for c in cands
+                                if str(c["label"]).strip().lower() == pick.lower()
+                            ),
+                            None,
+                        )
+                        if label_match is None:
+                            out.write(
+                                f"Invalid option {pick!r}. Enter [1-{len(cands)}], "
+                                "an exact option label, or 'x' to abort.\n"
+                            )
+                            out.flush()
+                            continue
+                        resolved = label_match
+                else:
+                    resolved = pick
                 return GateDecision(
                     gate_id=request.gate_id,
                     outcome="approve",
                     decided_by=decided_by,
                     channel="cli",
-                    note=pick,
+                    note=resolved,
                 )
             out.write("Input cannot be empty. Please enter your choice or 'x'.\n")
             out.flush()

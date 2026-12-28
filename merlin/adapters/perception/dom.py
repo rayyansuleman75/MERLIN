@@ -111,7 +111,9 @@ _JS_WALKER_SCRIPT = """
 
     const wrapLabel = (typeof el.closest === 'function') ? el.closest('label') : null;
     if (wrapLabel) {
-      const wrapText = readableText(wrapLabel);
+      const clone = wrapLabel.cloneNode(true);
+      clone.querySelectorAll('style, script, select, textarea, input').forEach(s => s.remove());
+      const wrapText = (clone.textContent || '').replace(/\\s+/g, ' ').trim();
       if (wrapText) return wrapText;
     }
 
@@ -191,7 +193,11 @@ _JS_WALKER_SCRIPT = """
       } else if (tag === 'SELECT') {
         role = 'select';
         interactive = true;
-        options = Array.from(el.options).map(o => o.text.trim() || o.value.trim());
+        const isReqSelect = el.hasAttribute('required');
+        options = Array.from(el.options)
+          .filter(o => !o.disabled && !(isReqSelect && (o.value || '').trim() === ''))
+          .map(o => o.text.trim() || o.value.trim())
+          .filter(Boolean);
         value = el.value || '';
       }
     }
@@ -208,6 +214,13 @@ _JS_WALKER_SCRIPT = """
         Math.round(rect.bottom)
       ];
 
+      const btnAttrType = (tag === 'BUTTON' && el.form && !el.hasAttribute('type'))
+        ? 'submit'
+        : type;
+      const attrs = {};
+      if (btnAttrType) attrs.type = btnAttrType;
+      if (el.readOnly) attrs.readonly = 'true';
+
       elements.push({
         id: merlinId,
         role: role,
@@ -222,7 +235,8 @@ _JS_WALKER_SCRIPT = """
         interactive: true,
         bounds: bounds,
         automation_id: el.id || null,
-        selector_hint: `[data-merlin-id="${merlinId}"]`
+        selector_hint: `[data-merlin-id="${merlinId}"]`,
+        attributes: attrs
       });
     }
 
@@ -355,6 +369,7 @@ class PlaywrightManager:
             with contextlib.suppress(Exception):
                 await self._pw.stop()
             self._pw = None
+            await asyncio.sleep(0)
 
     async def __aenter__(self) -> Page:
         return await self.start()
@@ -370,6 +385,12 @@ async def extract_dom_elements(page: Page) -> list[ElementRecord]:
     for item in raw_elements:
         bounds = item.get("bounds")
         bounds_tuple = tuple(bounds) if isinstance(bounds, list) and len(bounds) == 4 else None
+        raw_attrs = item.get("attributes")
+        attrs = (
+            {str(k): str(v) for k, v in raw_attrs.items()}
+            if isinstance(raw_attrs, dict)
+            else {}
+        )
         record = ElementRecord(
             role=item["role"],
             label=item.get("label", ""),
@@ -385,6 +406,7 @@ async def extract_dom_elements(page: Page) -> list[ElementRecord]:
             bounds=bounds_tuple,
             automation_id=item.get("automation_id"),
             selector_hint=item.get("selector_hint"),
+            attributes=attrs,
         )
         records.append(record)
     return records
