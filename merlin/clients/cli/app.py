@@ -348,6 +348,7 @@ async def run_live_task(
                 run_id=run_id,
                 pre_run_request_ids=(req_id,),
                 on_event=renderer.handle_event,
+                trajectory_store=traj_store,
             )
         except PoolError as exc:
             if audit.get_run_record(run_id).status == "RUNNING":

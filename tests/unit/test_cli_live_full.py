@@ -494,7 +494,7 @@ async def test_lookup_dotted_list_index_and_xls_write_strict_json(tmp_path: Path
     import pytest
 
     from merlin.adapters.tools.executors import build_default_tool_executors
-    from merlin.runtime import _lookup_dotted
+    from merlin.core.planning.scheduler import lookup_dotted as _lookup_dotted
 
     data = {"search_results": [{"url": "https://example.org/doc.pdf"}]}
     assert _lookup_dotted(data, "search_results", ".0.url") == "https://example.org/doc.pdf"
