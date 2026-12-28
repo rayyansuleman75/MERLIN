@@ -229,3 +229,180 @@ async def test_ct_rply_verification_remains_active_and_failed_distill_rejected(
     rep = await executor.replay(run_id="rply-fail", playbook=pb)
     assert rep.status == "FAILED"
     assert rep.llm_calls == 0
+
+
+async def test_ct_dist_m31_hardening_recovered_runs_fu03_redacted_pw_and_inv2_audit(
+    tmp_path: Path,
+) -> None:
+    """M3.1 (DIST-02..04, FU-03): recovered runs, gate IDs, *** secrets, and INV-2 audit."""
+    import subprocess
+    import sys
+
+    import pytest
+
+    from merlin.core.distiller import audit_playbook_literals, audit_playbooks_dir
+    from merlin.core.dsl import FsAction
+    from merlin.core.dsl.interpolate import MissingParamError
+    from merlin.core.loop import TrajectoryEntry
+
+    repo_root = Path(__file__).resolve().parents[2]
+    audit_script = repo_root / "scripts" / "audit_playbooks_inv2.py"
+
+    # FU-03: ignore G2/G3 substrings inside run_id UUIDs
+    entries = (
+        TrajectoryEntry(
+            run_id="run-G3abc-1",
+            step_index=0,
+            compact_state="[PAGE]",
+            action_json=TypeAction(n=1, text="USER-1").model_dump_json(),
+            verify_passed=True,
+            verify_reason="ok",
+        ),
+        TrajectoryEntry(
+            run_id="run-G3abc-1",
+            step_index=1,
+            compact_state="[PAGE]",
+            action_json=ClickAction(n=2).model_dump_json(),
+            verify_passed=False,
+            verify_reason="transient fail replaced by replan",
+        ),
+        TrajectoryEntry(
+            run_id="run-G3abc-1",
+            step_index=2,
+            compact_state="[PAGE]",
+            action_json=TypeAction(n=3, text="***").model_dump_json(),
+            verify_passed=True,
+            verify_reason="read-back matched",
+            gate_id="run-G3abc-s2-G2",
+        ),
+    )
+
+    # Strict failure mode still rejects recovered runs when requested
+    with pytest.raises(DistillationError, match="failed step 1"):
+        distill_trajectory(
+            run_id="run-G3abc-1",
+            name="strict_fail",
+            entries=entries,
+            ignore_recovered_failures=False,
+        )
+
+    # Trailing failed step is always rejected even when prior steps passed
+    with pytest.raises(DistillationError, match="failed step 1"):
+        distill_trajectory(
+            run_id="run-incomplete",
+            name="incomplete",
+            entries=entries[:2],
+        )
+
+    # Default DIST-02 mode distills the winning steps, fixes gate kind (G2), & parameterizes ***
+    pb = distill_trajectory(
+        run_id="run-G3abc-1",
+        name="recovered_login",
+        entries=entries,
+        param_bindings={"USER-1": "row.user"},
+        strict_parameterization=True,
+    )
+    assert [s.id for s in pb.steps] == [1, 2]
+    assert pb.gates[0].after_step == 2
+    assert pb.gates[0].kind == "G2"
+    assert pb.steps[1].gate_kind == "G2"
+    assert pb.steps[1].action == TypeAction(n=3, text="$secret_s2")
+    assert set(pb.params) == {"row", "secret_s2"}
+    assert "***" not in pb.model_dump_json()
+    assert audit_playbook_literals(pb) == []
+
+    # Save / list / reload round-trip (DIST-04) + INV-2 CLI audit clean
+    pb_dir = tmp_path / "playbooks"
+    store = PlaybookStore(pb_dir)
+    store.save(pb)
+    assert len(store.list_playbooks()) == 1
+    assert audit_playbooks_dir(pb_dir) == {}
+    ok_proc = subprocess.run(
+        [sys.executable, str(audit_script), "--dir", str(pb_dir)],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert ok_proc.returncode == 0
+
+    # Replay requires explicit secret_s2 param (never hardcodes credentials)
+    db_path = tmp_path / "rply_sec.db"
+    audit = AuditStore(db_path)
+    gates = GateQueue(db_path)
+    kill = KillSwitch()
+    replayed_texts: list[str] = []
+
+    async def act(action: object, idx: int) -> ResultEnvelope:
+        assert isinstance(action, TypeAction)
+        replayed_texts.append(action.text)
+        return ResultEnvelope(action_id=f"r-{idx}", verb="type", success=True, latency_ms=1.0)
+
+    async def probe() -> ObservationContext:
+        return ObservationContext()
+
+    def _approve_gate(ev: str, payload: dict[str, object]) -> None:
+        if ev == "gate_wait":
+            gates.submit_decision(
+                GateDecision(
+                    gate_id=str(payload["gate_id"]),
+                    outcome="approve",
+                    decided_by="op",
+                    channel="cli",
+                )
+            )
+
+    executor = ReplayExecutor(
+        audit_store=audit,
+        gate_queue=gates,
+        kill_switch=kill,
+        act=act,
+        probe=probe,
+        on_event=_approve_gate,
+    )
+    with pytest.raises(MissingParamError):
+        await executor.replay(run_id="r-missing", playbook=pb, params={"row": {"user": "bob"}})
+    assert replayed_texts == ["bob"]
+    replayed_texts.clear()
+
+    rep = await executor.replay(
+        run_id="r-ok",
+        playbook=pb,
+        params={"row": {"user": "bob"}, "secret_s2": "runtime-pw"},
+    )
+    assert rep.status == "COMPLETED"
+    assert rep.llm_calls == 0
+    assert replayed_texts == ["bob", "runtime-pw"]
+
+    # INV-2 violations caught by strict distiller and CLI audit (DIST-03)
+    with pytest.raises(DistillationError, match="INV-2"):
+        distill_trajectory(
+            run_id="unparam",
+            name="bad_unparam",
+            entries=(entries[0],),
+            strict_parameterization=True,
+        )
+
+    bad_pb = pb.model_copy(
+        update={
+            "name": "bad_literal_pb",
+            "steps": (
+                pb.steps[0].model_copy(update={"action": TypeAction(n=1, text="RAW_SECRET")}),
+                pb.steps[1].model_copy(
+                    update={"action": FsAction(op="copy", src="C:\\raw.txt", dst="$undeclared")}
+                ),
+            ),
+        }
+    )
+    store.save(bad_pb)
+    issues = audit_playbooks_dir(pb_dir)
+    assert "bad_literal_pb.json" in issues
+    bad_proc = subprocess.run(
+        [sys.executable, str(audit_script), "--dir", str(pb_dir)],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert bad_proc.returncode == 1
+    assert "bad_literal_pb.json" in bad_proc.stdout

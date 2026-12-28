@@ -1,3 +1,10 @@
+## Phase 0–2 Loose Ends & Honest Disclosures (Non-Blocking for Phase 3)
+- [x] **Merge `SEC-1-ACT` (`fix/sec-1-action-redaction` @ `be019f8`):** Merged into `main` (`757de85`).
+- [ ] **`M2.5` Measurement Disclosure (`ADR-038` vs `Doc 2 M2.5`):** `docs/evidence/GM2/eval_table_v0.md` (`20/20`, `100.0%`) is **adapter-driven `live_eval`**, not full 20-task NL-planned first-run SR (full LLM-planned 20-task SR is deferred to `M4.2`, alongside existing `10/10` Web, `5/5` Win, and Bata NL runs).
+- [ ] **Doc-Suite Consistency (`Doc 5 §9.1`, batch before Phase 4/6):** (1) Align `Doc 2 M2.2` with `ADR-025` (`G4` deferred to `M6.1`); (2) amend `SRS EI-CM-1` for Tavily + Wikipedia search egress (`ADR-038`); (3) note `M0.6` verified on 1 dev machine + `windows-latest` CI (solo dev); (4) disclose `NFR-7`/`AC-11` (`7` Phase 2 `merlin/core/` revisions / `14` total after `SEC-1-ACT`).
+- [ ] **Verification & Hygiene Reminders:** Capture one live physical `Ctrl+Alt+F12` kill-switch drill (`SFR-2`, `Doc 5 §8.4`); install/run `pytest-cov` before `GM-3` exit to measure `Doc 5 §7.2` (`core/ >=70%` coverage); revisit manual Urdu/RTL demo check before final SRS acceptance (`ADR-035`, automated tests pass).
+- [ ] **Post-`GM-3` / Deferred Items:** `LIVE-05..07` (50+ item API-first/bounded pagination, links/alt, `browser.wait`), `FU-01` (Gemini Vision `0-1000` -> pixel bounds), `FU-02`, `FU-05`, `FU-06`, `P2-01 S3` (`navigate` title check), `CLI-RES` (`DagPlan` resume).
+
 # MERLIN — Project Mind (Single-File AI & Team Context Handoff)
 
 > **Last updated:** 2026-12-28 (PKT)
@@ -37,7 +44,7 @@
 - [ ] **SEC-1-ACT (`S1/S2` | `SEC-1`, `NFR-9`, `INV-2`)** — `AuditStore.append_step()` (`merlin/core/audit.py`) stores `action_json` verbatim (passwords are already masked in `read_back_value` and `capture_screenshot()`). Audit/redact password-field `TypeAction.text` before persisting to `audit_steps` / `run_trajectories` (without breaking non-password replay tests).
 
 #### B. Phase 3 (`GM-3` — Amortization Engine, Separate PRs)
-- [ ] **M3.1 / DIST-02 (`S2` | `FR-PB-01..04`, `INV-2`)** — `distill_trajectory()` (`merlin/core/distiller.py`) raises `DistillationError` on any `verify_passed=False` row; select winning attempt trajectory for runs recovered via `FR-VER-03` retry or `FR-PLN-06` branch replan while keeping failed attempts logged (`FR-PB-01`). Also complete `DIST-03/04` (CI `INV-2` zero-literals scan) and **FU-03** (`_infer_gate_kind()` UUID/substring fix).
+- [x] **M3.1 / DIST-02..04 & FU-03 (`FR-PB-01..05`, `INV-2`)** — *Implemented on `feat/m3-1-distiller-hardening` (`ADR-042`).* Updated `distill_trajectory()` (`merlin/core/distiller.py`) to skip superseded `verify_passed=False` rows on recovered runs (still rejecting empty, zero-pass, or trailing-failed runs, plus strict opt-out), auto-parameterize redacted `"***"` credentials (`$secret_s<idx>`), fix `_infer_gate_kind()` via token-boundary regex (`FU-03`), and add `audit_playbook_literals()` / `audit_playbooks_dir()`. Added `PlaybookStore.list_playbooks()` (`merlin/core/playbook.py`), CI-gated `scripts/audit_playbooks_inv2.py` (`.github/workflows/ci.yml`), and `test_ct_dist_m31_hardening...` (`tests/contracts/test_ct_dist_rply.py`). Verified: `ruff` clean, `mypy` clean (`118` files), `171 passed`.
 - [ ] **M3.2 / RPLY-02..04 & FU-04** — Parameter rebinding (`x3` row files), playbook stats updater, and `replay.py` `perceive()` latency check vs `NFR-2` (`p50 <= 150 ms/step`, `0` LLM ledger rows).
 - [ ] **M3.3–M3.4 / HEAL-01..06** — Multi-signal fingerprints, weighted matcher (`>=0.9` / `0.6–0.9` / `<0.6`), scope-limited re-locate + `es.exe`, zero-touch `break -> heal -> continue -> update` loop, drift-injection rig (`HR`), and `R12` false-positive hunt.
 - [ ] **M3.5 / EVAL-05** — Freeze 20-task regression bed + PR gate hook (proven by red test); capture `docs/evidence/GM3/` (first-run / replay / break-heal).

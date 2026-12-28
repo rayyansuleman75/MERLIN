@@ -56,5 +56,8 @@ jobs:
       - name: Smoke test (CI mode)
         run: python scripts/smoke_test.py --ci
 
+      - name: Playbook INV-2 zero-literals audit
+        run: python scripts/audit_playbooks_inv2.py
+
       - name: Kernel revision counter (NFR-7)
         run: python scripts/kernel_changelog.py
