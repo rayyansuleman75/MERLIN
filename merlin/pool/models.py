@@ -8,7 +8,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 Tier = Literal["small", "large", "vision"]
-Role = Literal["decide", "extract", "compact", "plan", "replan", "vision"]
+Role = Literal["decide", "extract", "compact", "long_context", "plan", "replan", "vision"]
 MessageRole = Literal["system", "user", "assistant"]
 AdapterKind = Literal["mock", "openai_compat", "gemini"]
 

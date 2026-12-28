@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import time
 from typing import Any
@@ -111,19 +112,26 @@ class OpenAICompatAdapter:
             "Content-Type": "application/json",
         }
 
+        http_timeout = httpx.Timeout(self._timeout_s, connect=min(10.0, self._timeout_s))
         t0 = time.perf_counter()
         try:
             if self._client is not None:
-                response = await self._client.post(
-                    self._endpoint, json=payload, headers=headers, timeout=self._timeout_s
+                response = await asyncio.wait_for(
+                    self._client.post(
+                        self._endpoint, json=payload, headers=headers, timeout=http_timeout
+                    ),
+                    timeout=self._timeout_s,
                 )
             else:
                 async with httpx.AsyncClient(
-                    timeout=self._timeout_s,
+                    timeout=http_timeout,
                     transport=httpx.AsyncHTTPTransport(retries=self._config.http_retries),
                 ) as client:
-                    response = await client.post(self._endpoint, json=payload, headers=headers)
-        except (httpx.TimeoutException, httpx.TransportError) as exc:
+                    response = await asyncio.wait_for(
+                        client.post(self._endpoint, json=payload, headers=headers),
+                        timeout=self._timeout_s,
+                    )
+        except (TimeoutError, httpx.TimeoutException, httpx.TransportError) as exc:
             raise TransientProviderError(
                 f"{self.provider_id} transport error: {type(exc).__name__}: {exc}"
             ) from exc

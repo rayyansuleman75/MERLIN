@@ -14,12 +14,12 @@
     },
     {
       "name": "http.download",
-      "description": "Download a file over HTTP/HTTPS to a local destination path.",
+      "description": "Download a file over HTTP/HTTPS to a local path. Returns dict {path, size_bytes, sha256}; reference the file via $out.path.",
       "params": {
         "url": {"type": "str", "required": true, "description": "Remote file address."},
         "dest_path": {"type": "str", "required": true, "description": "Local destination path."}
       },
-      "returns": "str",
+      "returns": "dict",
       "irreversible": false,
       "default_gate": null
     },
@@ -68,10 +68,10 @@
     },
     {
       "name": "xls.write",
-      "description": "Write tabular rows to a local spreadsheet file.",
+      "description": "Write tabular rows to a local .csv or .xlsx spreadsheet file (.csv is built-in; accepts a list of row objects or a $ref to a JSON array string from llm.summarize).",
       "params": {
-        "file_path": {"type": "str", "required": true, "description": "Output spreadsheet path."},
-        "rows": {"type": "list", "required": true, "description": "Rows to write."},
+        "file_path": {"type": "str", "required": true, "description": "Output .csv or .xlsx path."},
+        "rows": {"type": "list", "required": true, "description": "List of row objects, or a $ref to a JSON array string of objects."},
         "sheet": {"type": "str", "required": false, "description": "Optional sheet name."}
       },
       "returns": "str",
@@ -161,6 +161,17 @@
       "description": "Click a web element. Runtime observes live DOM before each step; no snapshot tool needed.",
       "params": {
         "n": {"type": "int", "required": true, "description": "Placeholder index (e.g. 1); runtime resolves actual element from description."}
+      },
+      "returns": "dict",
+      "irreversible": false,
+      "default_gate": null
+    },
+    {
+      "name": "browser.select",
+      "description": "Choose an option from a <select> dropdown. Runtime observes live DOM before each step; no snapshot tool needed.",
+      "params": {
+        "n": {"type": "int", "required": true, "description": "Placeholder index (e.g. 1); runtime resolves actual <select> control."},
+        "option": {"type": "str", "required": true, "description": "Exact option text or value to select."}
       },
       "returns": "dict",
       "irreversible": false,

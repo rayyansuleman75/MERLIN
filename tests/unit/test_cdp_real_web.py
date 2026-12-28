@@ -138,6 +138,7 @@ async def test_execute_live_dag_chains_extract_to_summarize_and_back(tmp_path: P
             "decide": "small",
             "extract": "small",
             "compact": "small",
+            "long_context": "large",
             "plan": "large",
             "replan": "large",
             "vision": "vision",
@@ -152,17 +153,32 @@ async def test_execute_live_dag_chains_extract_to_summarize_and_back(tmp_path: P
                 roles=("decide", "compact", "extract"),
                 priority=1,
             ),
+            ProviderConfig(
+                id="mock-large",
+                adapter="mock",
+                api_key_env="MOCK_KEY",
+                model="mock-l",
+                tier="large",
+                roles=("plan", "replan", "long_context"),
+                priority=1,
+            ),
         ),
     )
-    mock = DeterministicMockProvider(
-        [
-            MockStep(content=json.dumps({"verb": "click", "n": 1})),
-            MockStep(content="Summary: Book costs £51.77 and is in stock."),
-        ],
+    m_small = DeterministicMockProvider(
+        [MockStep(content=json.dumps({"verb": "click", "n": 1}))],
         provider_id="mock-small",
         model="mock-s",
     )
-    router = ModelRouter(cfg, CallLedger(db_path), adapters={"mock-small": mock})
+    m_large = DeterministicMockProvider(
+        [MockStep(content="Summary: Book costs £51.77 and is in stock.")],
+        provider_id="mock-large",
+        model="mock-l",
+    )
+    router = ModelRouter(
+        cfg,
+        CallLedger(db_path),
+        adapters={"mock-small": m_small, "mock-large": m_large},
+    )
     runtime = MultiBodyRuntime(
         headless=True,
         router=router,

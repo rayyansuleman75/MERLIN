@@ -9,6 +9,7 @@ role_to_tier:
   decide: small
   extract: small
   compact: small
+  long_context: large
   plan: large
   replan: large
   vision: vision
@@ -44,10 +45,11 @@ providers:
     supports_vision: false
     # Live 429 verified 2026-12-25: Groq free OTPM cap on qwen3.8-27b is 1000.
     max_output_tokens: 900
+    # Live 429 verified 2026-12-25: Groq free ITPM cap on qwen3.8-27b is 7000.
     limits:
       rpm: 10
       rpd: 100
-      tpm: 8000
+      tpm: 7000
       tpd: 200000
 
   - id: groq-large

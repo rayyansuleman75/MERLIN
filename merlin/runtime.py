@@ -10,7 +10,7 @@ import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any, Literal, Protocol
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 from pydantic import BaseModel, ConfigDict
 
@@ -40,6 +40,7 @@ from merlin.core.compact import CompactPageState, RenderedCompactState, render_c
 from merlin.core.dsl import (
     Action,
     ActionDispatcher,
+    ClickAction,
     FsAction,
     GateKind,
     LaunchAction,
@@ -49,6 +50,7 @@ from merlin.core.dsl import (
     ResultEnvelope,
     ScrollAction,
     ScrollDirection,
+    SelectAction,
     TypeAction,
     parse_action,
 )
@@ -64,6 +66,7 @@ from merlin.core.verify import (
     UrlContainsSpec,
     VerificationResult,
     poll_postcondition,
+    requires_unverifiable_confirmation,
 )
 from merlin.pool import ChatMessage, ChatRequest, ModelRouter, PoolError, chat_json
 
@@ -75,6 +78,7 @@ LIVE_TOOL_NAMES: frozenset[str] = frozenset(
     {
         "browser.navigate",
         "browser.click",
+        "browser.select",
         "browser.type",
         "browser.submit",
         "browser.scroll",
@@ -88,6 +92,134 @@ LIVE_TOOL_NAMES: frozenset[str] = frozenset(
 _SCROLL_DIRS: frozenset[str] = frozenset({"up", "down", "left", "right"})
 _REF_TOKEN_RE = re.compile(r"\$([a-zA-Z_][a-zA-Z0-9_]*)((?:\.[a-zA-Z0-9_]+)*)")
 _SELECTOR_ID_RE = re.compile(r'^(?:uia:id=|\[data-merlin-id=")(\d+)(?:"\])?$')
+
+
+def resolve_adapter_element_id(rendered: RenderedCompactState, action_n: int) -> int:
+    """Translate compact prompt [n] back to its adapter element ID via selector_hint."""
+    if action_n not in rendered.element_map:
+        return action_n
+    hint = rendered.element_map[action_n].selector_hint or ""
+    match = _SELECTOR_ID_RE.match(hint)
+    return int(match.group(1)) if match is not None else action_n
+
+
+_FILTER_GOAL_RE = re.compile(r"\b(?:filter|facet|narrow)\b", re.IGNORECASE)
+_COMPACT_ID_PREFIX_RE = re.compile(r"^\[(\d+)\]\s")
+
+
+def _clicked_was_collapsed(rendered: RenderedCompactState, action_obj: Action) -> bool:
+    if not isinstance(action_obj, ClickAction):
+        return False
+    for compact_n, elem in rendered.element_map.items():
+        if resolve_adapter_element_id(rendered, compact_n) == action_obj.n:
+            return elem.expanded is False
+    return False
+
+
+def _is_cross_path_link(page_url: str | None, role: str, value: str | None) -> bool:
+    if role != "link" or not value or not page_url:
+        return False
+    cur = urlparse(page_url)
+    dst = urlparse(urljoin(page_url, value))
+    if dst.scheme not in ("http", "https", "file"):
+        return False
+    return (
+        dst.netloc.lower() != cur.netloc.lower()
+        or dst.path.rstrip("/") != cur.path.rstrip("/")
+    )
+
+
+def _has_in_page_filter_candidate(page_url: str | None, rendered: RenderedCompactState) -> bool:
+    for elem in rendered.element_map.values():
+        if elem.role in ("checkbox", "radio", "select"):
+            return True
+        if elem.role == "button" and elem.expanded is False:
+            return True
+        if (
+            elem.role == "link"
+            and elem.value
+            and "?" in elem.value
+            and not _is_cross_path_link(page_url, elem.role, elem.value)
+        ):
+            return True
+    return False
+
+
+def _strip_cross_path_links(
+    page_url: str | None,
+    rendered: RenderedCompactState,
+) -> tuple[RenderedCompactState, set[int]]:
+    excluded_compact: set[int] = set()
+    excluded_adapter: set[int] = set()
+    for compact_n, elem in rendered.element_map.items():
+        if _is_cross_path_link(page_url, elem.role, elem.value):
+            excluded_compact.add(compact_n)
+            excluded_adapter.add(resolve_adapter_element_id(rendered, compact_n))
+    kept_lines: list[str] = []
+    for line in rendered.text.splitlines():
+        m = _COMPACT_ID_PREFIX_RE.match(line)
+        if m is not None and int(m.group(1)) in excluded_compact:
+            continue
+        kept_lines.append(line)
+    kept_map = {k: v for k, v in rendered.element_map.items() if k not in excluded_compact}
+    filtered = rendered.model_copy(
+        update={
+            "text": "\n".join(kept_lines),
+            "element_map": kept_map,
+            "retained_count": len(kept_map),
+        }
+    )
+    return filtered, excluded_adapter
+
+
+async def _decide_for_step(
+    runtime: MultiBodyRuntime,
+    step: PlanStep,
+    rendered: RenderedCompactState,
+    page_url: str | None,
+    *,
+    allow_done: bool = False,
+) -> Action:
+    action = await runtime.decide(step, rendered, allow_done=allow_done)
+    if isinstance(action, ClickAction):
+        for compact_n, elem in rendered.element_map.items():
+            if resolve_adapter_element_id(rendered, compact_n) == action.n:
+                if elem.role == "select" and elem.options:
+                    retry_step = step.model_copy(
+                        update={
+                            "description": (
+                                f"{step.description} (element [{compact_n}] is a <select> "
+                                "dropdown — you MUST return verb='select' with one of its "
+                                "options, NOT verb='click')"
+                            )
+                        }
+                    )
+                    action = await runtime.decide(retry_step, rendered, allow_done=allow_done)
+                break
+    if (
+        not page_url
+        or not _FILTER_GOAL_RE.search(step.description)
+        or not isinstance(action, ClickAction)
+    ):
+        return action
+    if not _has_in_page_filter_candidate(page_url, rendered):
+        return action
+    filtered, excluded_adapter = _strip_cross_path_links(page_url, rendered)
+    if action.n not in excluded_adapter:
+        return action
+    logger.info(
+        "Filter step %d picked cross-path nav link n=%d on %s; retrying with in-page controls",
+        step.step_index,
+        action.n,
+        page_url,
+    )
+    retry_action = await runtime.decide(step, filtered, allow_done=allow_done)
+    if isinstance(retry_action, ClickAction) and retry_action.n in excluded_adapter:
+        raise RuntimeError(
+            f"Filter step {step.step_index} selected cross-path nav link n={retry_action.n} "
+            "after excluding navigation links."
+        )
+    return retry_action
 
 
 class ProfileLookup(Protocol):
@@ -208,6 +340,8 @@ class MultiBodyRuntime:
         es_root: Path | None = None,
         run_id: str = "live",
         on_download: Callable[[dict[str, Any]], None] | None = None,
+        decide_compact_tokens: int = 3000,
+        decide_max_tokens: int = 1024,
     ) -> None:
         self._artifact_store = artifact_store if artifact_store is not None else ArtifactStore()
         self._run_id = run_id
@@ -243,6 +377,8 @@ class MultiBodyRuntime:
         self._active_tree_quality: TreeQuality = "rich"
         self._last_read_value: str | None = None
         self._step_counter = 0
+        self._decide_compact_tokens = decide_compact_tokens
+        self._decide_max_tokens = decide_max_tokens
 
         self._web_dispatcher = ActionDispatcher()
         register_web_executors(self._web_dispatcher, self._web)
@@ -272,6 +408,10 @@ class MultiBodyRuntime:
     @property
     def desktop_manager(self) -> UiaDesktopManager:
         return self._uia
+
+    @property
+    def decide_compact_tokens(self) -> int:
+        return self._decide_compact_tokens
 
     @property
     def router(self) -> ModelRouter | None:
@@ -400,13 +540,26 @@ class MultiBodyRuntime:
             logger.warning("Perception escalation unavailable (%s: %s)", type(exc).__name__, exc)
             return state
 
-    async def decide(self, step: PlanStep, rendered: RenderedCompactState) -> Action:
+    async def decide(
+        self,
+        step: PlanStep,
+        rendered: RenderedCompactState,
+        *,
+        allow_done: bool = False,
+    ) -> Action:
         """Select next Action DSL verb using ModelRouter small tier."""
         if self._router is None:
             raise RuntimeError(
                 f"Step {step.step_index} ({step.description}) has no pre-bound action "
                 "and no ModelRouter was provided."
             )
+        done_rule = (
+            "7. If the step goal is already fully satisfied after the previous click "
+            "(e.g., only expanding a panel was requested), return "
+            '{"verb": "done", "summary": "..."}.\n'
+            if allow_done
+            else ""
+        )
         prompt = (
             "You are choosing the single best Action DSL v1 JSON object for this step.\n"
             f"Active body: {self._active_body}\n"
@@ -422,9 +575,15 @@ class MultiBodyRuntime:
             "or 'scroll_into_view' to reveal off-screen rows.\n"
             "5. Set \"press_enter\": true on 'type' whenever the step asks to press Enter "
             "or submit the field (default is false).\n"
+            "6. For in-page filtering, narrowing, or faceting steps, NEVER pick a 'link' "
+            "whose URL path differs from the current page path. Pick a 'checkbox', 'radio', "
+            "'select', same-path '?query' filter link, or a 'collapsed' facet 'button' "
+            "(even if its label names the category rather than the specific value).\n"
+            f"{done_rule}"
             "Return ONLY a JSON object, for example:\n"
             '  {"verb": "type", "n": 3, "text": "...", "press_enter": true}\n'
             '  {"verb": "click", "n": 4}\n'
+            '  {"verb": "select", "n": 5, "option": "Option 2"}\n'
         )
         req = ChatRequest(
             messages=(
@@ -434,18 +593,15 @@ class MultiBodyRuntime:
             role="decide",
             request_id=f"decide-s{step.step_index}",
             json_mode=True,
-            max_tokens=512,
+            max_tokens=self._decide_max_tokens,
         )
         raw, _ = await chat_json(self._router, req)
         action = parse_action(raw)
         action_n = getattr(action, "n", None)
-        if isinstance(action_n, int) and action_n in rendered.element_map:
-            hint = rendered.element_map[action_n].selector_hint or ""
-            match = _SELECTOR_ID_RE.match(hint)
-            if match is not None:
-                real_n = int(match.group(1))
-                if real_n != action_n:
-                    action = action.model_copy(update={"n": real_n})
+        if isinstance(action_n, int):
+            real_n = resolve_adapter_element_id(rendered, action_n)
+            if real_n != action_n:
+                action = action.model_copy(update={"n": real_n})
         return action
 
     async def execute_tool(
@@ -519,6 +675,7 @@ class MultiBodyRuntime:
                     latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
                 )
             self._active_body = "web"
+            await self._web.attach_download_listener()
             return await self._web_dispatcher.execute(action, action_id=act_id)
 
         if isinstance(action, LaunchAction):
@@ -642,6 +799,14 @@ def _lookup_dotted(outputs: Mapping[str, Any], root: str, dotted: str) -> Any:
         for part in dotted.lstrip(".").split("."):
             if isinstance(cur, Mapping) and part in cur:
                 cur = cur[part]
+            elif isinstance(cur, (list, tuple)) and part.isdigit():
+                list_idx = int(part)
+                if 0 <= list_idx < len(cur):
+                    cur = cur[list_idx]
+                else:
+                    raise IndexError(
+                        f"Output list index out of range: ${root}{dotted} (len={len(cur)})"
+                    )
             else:
                 raise KeyError(f"Unresolved output path: ${root}{dotted}")
     return cur
@@ -677,8 +842,8 @@ def _build_action_for_node(
     if node.tool == "browser.navigate":
         url = str(resolved_args["url"])
         parsed = urlparse(url)
-        sub = f"{parsed.netloc}{parsed.path.rstrip('/')}" if parsed.netloc else ""
-        return (NavigateAction(url=url), UrlContainsSpec(substring=sub) if sub else None)
+        host = parsed.netloc.lower().removeprefix("www.")
+        return (NavigateAction(url=url), UrlContainsSpec(substring=host) if host else None)
     if node.tool == "browser.scroll":
         raw_dir = str(resolved_args.get("direction", "down")).lower()
         direction: ScrollDirection = (
@@ -706,8 +871,10 @@ def _verify_live_step(
     node: DagNode,
     action_obj: Action | None,
     result: ResultEnvelope,
+    *,
+    require_postcondition: bool = False,
 ) -> VerificationResult:
-    """Honest non-polled verification (FR-VER-01): catches empty search & read-back drift."""
+    """Honest non-polled verification (FR-VER-01/04): catches empty search & unverified steps."""
     if node.tool == "web.search" and isinstance(result.output, list) and len(result.output) == 0:
         return VerificationResult(
             passed=False,
@@ -729,11 +896,57 @@ def _verify_live_step(
             kind="value_read_back",
             reason=f"field read-back mismatch or unavailable: got {actual!r}",
         )
-    if action_obj is not None:
+    if isinstance(action_obj, SelectAction):
+        if isinstance(result.output, dict) and result.output.get("selection_verified") is True:
+            return VerificationResult(
+                passed=True,
+                kind="value_read_back",
+                reason=f"selected option verified ({result.output.get('values')})",
+            )
+        return VerificationResult(
+            passed=False,
+            kind="value_read_back",
+            reason=f"select option verification failed or unavailable: {result.output!r}",
+        )
+    if (
+        isinstance(action_obj, ClickAction)
+        and isinstance(result.output, dict)
+        and result.output.get("navigated") is True
+    ):
         return VerificationResult(
             passed=True,
-            kind="action_result",
-            reason="action executed (no typed postcondition attached)",
+            kind="url_changed",
+            reason=f"click navigated to {result.output.get('url')}",
+        )
+    if action_obj is not None:
+        return VerificationResult(
+            passed=not require_postcondition,
+            kind="unverified_action",
+            reason=(
+                "unverifiable action rejected (no typed postcondition; FR-VER-01/04)"
+                if require_postcondition
+                else "no typed postcondition attached (unverified action)"
+            ),
+        )
+    if node.tool == "xls.write":
+        raw_path = (
+            result.output.get("path")
+            if isinstance(result.output, dict)
+            else result.output
+        )
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            return VerificationResult(
+                passed=False,
+                kind="file_exists",
+                reason=f"xls.write returned invalid path output: {result.output!r}",
+            )
+        written = Path(raw_path)
+        size = written.stat().st_size if written.is_file() else 0
+        ok = written.is_file() and size > 0
+        return VerificationResult(
+            passed=ok,
+            kind="file_exists",
+            reason=f"csv/xlsx written ({size} bytes)" if ok else "empty/missing",
         )
     return VerificationResult(
         passed=True,
@@ -756,6 +969,8 @@ async def execute_live_dag(
     pre_run_request_ids: tuple[str, ...] = (),
     poll_interval_s: float = DEFAULT_POLL_INTERVAL_S,
     poll_timeout_s: float = DEFAULT_POLL_TIMEOUT_S,
+    require_postcondition: bool = False,
+    max_expand_substeps: int = 2,
 ) -> LiveDagReport:
     """Execute a full mixed GUI + non-GUI DagPlan preserving $outputs and INV-1/INV-6."""
     t0 = time.perf_counter()
@@ -772,34 +987,35 @@ async def execute_live_dag(
         audit_store.start_run(run_id=run_id, task_text=dag.task, plan_json=dag.model_dump_json())
 
     run_cost_usd = 0.0
-    ledger_offset = 0
+    seen_ledger_ids: set[int] = set()
     active_router = runtime.router
     if active_router is not None:
-        existing_entries = active_router.ledger.list_entries()
-        ledger_offset = len(existing_entries)
-        if pre_run_request_ids:
-            for entry in existing_entries:
-                if any(entry.request_id.startswith(p) for p in pre_run_request_ids):
-                    audit_store.record_llm_call(
-                        run_id=run_id,
-                        step_index=0,
-                        request_id=entry.request_id,
-                        provider=entry.provider,
-                        model=entry.model,
-                        role=entry.role,
-                        total_tokens=entry.total_tokens,
-                        latency_ms=entry.latency_ms,
-                    )
-                    run_cost_usd += entry.cost_usd
+        for entry in active_router.ledger.list_entries():
+            seen_ledger_ids.add(entry.id)
+            if pre_run_request_ids and any(
+                entry.request_id == p or entry.request_id.startswith(f"{p}:")
+                for p in pre_run_request_ids
+            ):
+                audit_store.record_llm_call(
+                    run_id=run_id,
+                    step_index=0,
+                    request_id=entry.request_id,
+                    provider=entry.provider,
+                    model=entry.model,
+                    role=entry.role,
+                    total_tokens=entry.total_tokens,
+                    latency_ms=entry.latency_ms,
+                )
+                run_cost_usd += entry.cost_usd
 
     def _mirror_new_llm_calls(step_index: int) -> None:
-        nonlocal ledger_offset, run_cost_usd
+        nonlocal run_cost_usd
         if active_router is None:
             return
-        entries = active_router.ledger.list_entries()
-        new_entries = entries[ledger_offset:]
-        ledger_offset = len(entries)
-        for entry in new_entries:
+        for entry in active_router.ledger.list_entries():
+            if entry.id in seen_ledger_ids:
+                continue
+            seen_ledger_ids.add(entry.id)
             audit_store.record_llm_call(
                 run_id=run_id,
                 step_index=step_index,
@@ -831,7 +1047,7 @@ async def execute_live_dag(
             state=ckpt_state,
             reason=reason,
         )
-        inv1 = audit_store.count_ungated_irreversible()
+        inv1 = audit_store.count_ungated_irreversible(run_id=run_id)
         inv6 = audit_store.verify_run_integrity(run_id).valid
         rep = LiveDagReport(
             run_id=run_id,
@@ -865,7 +1081,9 @@ async def execute_live_dag(
         if is_gui_or_fs:
             if node.tool != "fs.delete":
                 raw_state = await runtime.perceive()
-                rendered = render_compact_state(raw_state)
+                rendered = render_compact_state(
+                    raw_state, max_tokens=runtime.decide_compact_tokens
+                )
                 compact_text = rendered.text
             else:
                 rendered = RenderedCompactState(
@@ -886,12 +1104,20 @@ async def execute_live_dag(
                     irreversible=spec.irreversible,
                     gate_kind=spec.default_gate,
                 )
-                action_obj = await runtime.decide(pstep, rendered)
+                action_obj = await _decide_for_step(runtime, pstep, rendered, raw_state.url)
             intended_json = action_obj.model_dump_json()
 
         gate_id: str | None = None
-        if spec.irreversible or spec.default_gate is not None:
+        needs_unverified_gate = require_postcondition and is_gui_or_fs and (
+            requires_unverifiable_confirmation(expect, irreversible=spec.irreversible)
+        )
+        if spec.irreversible or spec.default_gate is not None or needs_unverified_gate:
             gate_kind: GateKind = spec.default_gate or "G1"
+            gate_reason = (
+                "Unverifiable action requires ask_user confirmation (FR-VER-04)"
+                if needs_unverified_gate and not spec.irreversible and spec.default_gate is None
+                else f"Required gate before {node.tool}"
+            )
             gate_id = f"{run_id}-s{idx}-{gate_kind}"
             shot_path = await runtime.capture_gate_screenshot(run_id, idx, gate_kind)
             gate_queue.open_gate(
@@ -905,7 +1131,7 @@ async def execute_live_dag(
                         intended_action=intended_json,
                         screenshot_path=shot_path,
                         diff_summary=node.description or node.tool,
-                        reason=f"Required gate before {node.tool}",
+                        reason=gate_reason,
                     ),
                 )
             )
@@ -920,8 +1146,32 @@ async def execute_live_dag(
                         f"Gate {gate_id} returned edit for non-GUI tool {node.tool!r}; "
                         "refusing to run unedited action.",
                     )
-                action_obj = parse_action(decision.edited_action)
+                edited_obj = parse_action(decision.edited_action)
+                if node.tool == "fs.delete":
+                    if not isinstance(edited_obj, FsAction) or edited_obj.op != "delete":
+                        return _finish_report(
+                            "FAILED",
+                            f"Gate {gate_id} edited fs.delete to incompatible action "
+                            f"{edited_obj.verb!r}; refusing execution.",
+                        )
+                elif isinstance(edited_obj, FsAction):
+                    return _finish_report(
+                        "FAILED",
+                        f"Gate {gate_id} edited GUI tool {node.tool!r} to FsAction; "
+                        "refusing execution.",
+                    )
+                original_intended_json = intended_json
+                action_obj = edited_obj
                 intended_json = action_obj.model_dump_json()
+                _emit(
+                    "gate_edited",
+                    {
+                        "run_id": run_id,
+                        "gate_id": gate_id,
+                        "original_action": original_intended_json,
+                        "edited_action": intended_json,
+                    },
+                )
 
         if action_obj is not None:
             result = await runtime.act(action_obj, idx)
@@ -930,11 +1180,130 @@ async def execute_live_dag(
 
         _mirror_new_llm_calls(step_index=idx)
 
+        # LIVE-01 Layer 2: clicking a collapsed ARIA/details control that didn't navigate
+        # re-observes the revealed panel and allows bounded follow-up action(s).
+        if (
+            action_obj is not None
+            and is_gui_or_fs
+            and result.success
+            and max_expand_substeps > 0
+            and isinstance(result.output, dict)
+            and not result.output.get("navigated")
+            and _clicked_was_collapsed(rendered, action_obj)
+        ):
+            for sub_idx in range(1, max_expand_substeps + 1):
+                if kill_switch.is_triggered():
+                    return _finish_report("HALTED", "Kill switch triggered")
+                sub_raw = await runtime.perceive()
+                sub_rendered = render_compact_state(
+                    sub_raw, max_tokens=runtime.decide_compact_tokens
+                )
+                sub_desc = node.description or f"Execute {node.tool}"
+                sub_step = PlanStep(
+                    step_index=idx,
+                    description=(
+                        f"[{node.tool}] {sub_desc} "
+                        "(previous click expanded a collapsed control; take the next "
+                        "action on the newly revealed options, or return verb='done' "
+                        "if the goal is already satisfied)"
+                    ),
+                    irreversible=spec.irreversible,
+                    gate_kind=spec.default_gate,
+                )
+                sub_action = await _decide_for_step(
+                    runtime, sub_step, sub_rendered, sub_raw.url, allow_done=True
+                )
+                _mirror_new_llm_calls(step_index=idx)
+                if sub_action.verb == "done":
+                    break
+
+                prev_verify = _verify_live_step(
+                    node,
+                    action_obj,
+                    result,
+                    require_postcondition=require_postcondition,
+                )
+                audit_store.append_step(
+                    run_id=run_id,
+                    step_index=idx,
+                    compact_state=compact_text,
+                    action_json=intended_json,
+                    result_json=result.model_dump_json(),
+                    verify_json=prev_verify.model_dump_json(),
+                    irreversible=spec.irreversible,
+                    gate_id=gate_id,
+                )
+
+                compact_text = sub_rendered.text
+                action_obj = sub_action
+                intended_json = action_obj.model_dump_json()
+                gate_id = None
+                if spec.irreversible or spec.default_gate is not None or needs_unverified_gate:
+                    sub_kind: GateKind = spec.default_gate or "G1"
+                    gate_id = f"{run_id}-s{idx}-sub{sub_idx}-{sub_kind}"
+                    sub_shot = await runtime.capture_gate_screenshot(run_id, idx, sub_kind)
+                    gate_queue.open_gate(
+                        GateRequest(
+                            gate_id=gate_id,
+                            run_id=run_id,
+                            step_index=idx,
+                            kind=sub_kind,
+                            evidence=EvidencePack(
+                                compact_state=compact_text,
+                                intended_action=intended_json,
+                                screenshot_path=sub_shot,
+                                diff_summary=sub_desc,
+                                reason=(
+                                    "Unverifiable action requires ask_user confirmation "
+                                    "(FR-VER-04)"
+                                    if needs_unverified_gate
+                                    and not spec.irreversible
+                                    and spec.default_gate is None
+                                    else f"Required gate before {node.tool} substep {sub_idx}"
+                                ),
+                            ),
+                        )
+                    )
+                    _emit("gate_wait", {"run_id": run_id, "gate_id": gate_id, "kind": sub_kind})
+                    sub_dec = await gate_queue.wait_for_decision(gate_id)
+                    if sub_dec.outcome == "abort":
+                        return _finish_report("ABORTED", f"Operator aborted gate {gate_id}")
+                    if sub_dec.outcome == "edit" and sub_dec.edited_action is not None:
+                        sub_edited = parse_action(sub_dec.edited_action)
+                        if isinstance(sub_edited, FsAction):
+                            return _finish_report(
+                                "FAILED",
+                                f"Gate {gate_id} edited GUI tool {node.tool!r} to FsAction; "
+                                "refusing execution.",
+                            )
+                        action_obj = sub_edited
+                        intended_json = action_obj.model_dump_json()
+
+                result = await runtime.act(action_obj, idx)
+                _mirror_new_llm_calls(step_index=idx)
+                if not result.success:
+                    break
+                if isinstance(result.output, dict) and result.output.get("navigated"):
+                    break
+                if not _clicked_was_collapsed(sub_rendered, action_obj):
+                    break
+
+        http_status = (
+            result.output.get("status")
+            if node.tool == "browser.navigate" and isinstance(result.output, dict)
+            else None
+        )
         if not result.success:
             verify_res = VerificationResult(
                 passed=False,
                 kind="action_result",
                 reason=result.error or "tool execution failed",
+            )
+        elif isinstance(http_status, int) and http_status >= 400:
+            verify_res = VerificationResult(
+                passed=False,
+                kind="http_status",
+                reason=f"navigate returned HTTP {http_status}",
             )
         elif expect is not None:
             verify_res = await poll_postcondition(
@@ -944,7 +1313,12 @@ async def execute_live_dag(
                 timeout_s=poll_timeout_s,
             )
         else:
-            verify_res = _verify_live_step(node, action_obj, result)
+            verify_res = _verify_live_step(
+                node,
+                action_obj,
+                result,
+                require_postcondition=require_postcondition,
+            )
 
         audit_store.append_step(
             run_id=run_id,

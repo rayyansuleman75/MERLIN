@@ -299,7 +299,7 @@ async def llm_summarize(
             ChatMessage(role="system", content=system_prompt),
             ChatMessage(role="user", content=text),
         ),
-        role="compact",
+        role="long_context",
         request_id=request_id,
         max_tokens=max_tokens,
     )
@@ -486,7 +486,58 @@ def build_default_tool_executors(
         return xls_read(str(args["file_path"]), sheet=args.get("sheet"))
 
     async def _xls_write(args: dict[str, Any]) -> Any:
-        return xls_write(str(args["file_path"]), list(args["rows"]), sheet=args.get("sheet"))
+        raw_rows = args["rows"]
+        if isinstance(raw_rows, str):
+            cleaned = raw_rows.strip()
+            if cleaned.startswith("```"):
+                lines = cleaned.splitlines()
+                if len(lines) >= 3 and lines[-1].strip() == "```":
+                    cleaned = "\n".join(lines[1:-1]).strip()
+            else:
+                fence_start = cleaned.lower().find("```json")
+                if fence_start == -1:
+                    fence_start = cleaned.find("```")
+                if fence_start != -1:
+                    after_fence = cleaned[fence_start + 3 :]
+                    newline_idx = after_fence.find("\n")
+                    if newline_idx != -1:
+                        body = after_fence[newline_idx + 1 :]
+                        fence_end = body.find("```")
+                        if fence_end != -1:
+                            cleaned = body[:fence_end].strip()
+            parsed: Any = None
+            try:
+                parsed = json.loads(cleaned)
+            except ValueError as exc:
+                decoder = json.JSONDecoder()
+                search_from = 0
+                found = False
+                while True:
+                    idx = cleaned.find("[", search_from)
+                    if idx == -1:
+                        break
+                    try:
+                        candidate, _ = decoder.raw_decode(cleaned, idx)
+                    except ValueError:
+                        search_from = idx + 1
+                        continue
+                    if isinstance(candidate, list) and all(
+                        isinstance(r, dict) for r in candidate
+                    ):
+                        parsed = candidate
+                        found = True
+                        break
+                    search_from = idx + 1
+                if not found:
+                    raise ValueError(
+                        f"xls.write 'rows' string must be a valid JSON list of objects: {exc}"
+                    ) from exc
+            raw_rows = parsed
+        if not isinstance(raw_rows, list) or not all(isinstance(r, dict) for r in raw_rows):
+            raise ValueError("xls.write 'rows' must be a list of objects (dict rows)")
+        if not raw_rows:
+            raise ValueError("xls.write refused empty rows list (refusing 0-byte output)")
+        return xls_write(str(args["file_path"]), raw_rows, sheet=args.get("sheet"))
 
     def _resolve_collision(raw: Any) -> CollisionPolicy:
         if raw is None:
