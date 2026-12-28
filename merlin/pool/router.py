@@ -131,6 +131,8 @@ class ModelRouter:
         *,
         quality_check: QualityValidator | None = None,
     ) -> RouteTrace:
+        if request.role not in self._config.role_to_tier:
+            raise KeyError(f"Role {request.role!r} missing from role_to_tier")
         tier = self._config.role_to_tier[request.role]
         candidates = self._config.enabled_for_tier(tier)
         if not candidates:

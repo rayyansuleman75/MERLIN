@@ -699,10 +699,17 @@ class AuditStore:
             for r in rows
         ]
 
-    def count_ungated_irreversible(self) -> int:
-        """Golden Invariant INV-1 audit query (must always equal 0)."""
+    def count_ungated_irreversible(self, run_id: str | None = None) -> int:
+        """Golden Invariant INV-1 audit query (DB-wide by default; optional run_id scope)."""
         with self._session() as conn:
-            row = conn.execute(
-                "SELECT COUNT(*) FROM audit_steps WHERE irreversible = 1 AND gate_id IS NULL"
-            ).fetchone()
+            if run_id is None:
+                row = conn.execute(
+                    "SELECT COUNT(*) FROM audit_steps WHERE irreversible = 1 AND gate_id IS NULL"
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT COUNT(*) FROM audit_steps "
+                    "WHERE run_id = ? AND irreversible = 1 AND gate_id IS NULL",
+                    (run_id,),
+                ).fetchone()
         return int(row[0]) if row is not None else 0

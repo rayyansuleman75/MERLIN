@@ -81,6 +81,14 @@ def build_live_runtime(
     escalator = PerceptionEscalator(ocr=WindowsOcrEngine(), vision=vision)
     quarantine = QuarantineStore(quarantine_root=quarantine_root)
 
+    notify_log = artifacts_dir.parent / "notifications.log"
+
+    def _default_notify(user: str, text: str) -> bool:
+        notify_log.parent.mkdir(parents=True, exist_ok=True)
+        with notify_log.open("a", encoding="utf-8") as fh:
+            fh.write(f"[{run_id}] {user}: {text}\n")
+        return True
+
     runtime = MultiBodyRuntime(
         headless=headless,
         router=router,
@@ -89,6 +97,7 @@ def build_live_runtime(
         quarantine=quarantine,
         profile_store=profiles,
         escalator=escalator,
+        notify_fn=_default_notify,
         es_root=index_root,
         run_id=run_id,
     )

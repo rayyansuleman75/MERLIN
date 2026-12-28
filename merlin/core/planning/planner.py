@@ -52,7 +52,13 @@ Rules:
    }}
 6. Every `$output_name` in `args` must come from a node in `after` (or its ancestors)
    and ALWAYS keep the leading `$` (e.g., `"$page_text"`, NEVER bare `"page_text"`).
-7. Include all required parameters for every tool call and never add undocumented parameters.
+7. When navigating to a URL obtained from `web.search`, you MUST use the exact output reference
+   (e.g., `"$search_results.0.url"`). NEVER guess or hallucinate URLs from search snippets.
+8. When the user prompt specifies using `$search_results.0.url` (or any `$var.0.url` reference),
+   you MUST set `args.url` to exactly that variable string reference. Never substitute it.
+9. Include all required parameters for every tool call and never add undocumented parameters.
+10. When searching for a website that later steps will browse via menus/links, query the
+    site/brand homepage rather than deep section or page-numbered queries.
 
 TOOL REGISTRY:
 {registry_json}

@@ -184,6 +184,24 @@ def validate_dag(
             errors.append(f"Node {node.id!r} uses unknown tool {node.tool!r}")
             continue
 
+        # Require dynamic $ref URL after web.search (no hardcoded URLs).
+        if node.tool == "browser.navigate" and not has_cycle:
+            valid_ancestors = _ancestors(node.id, deps_map)
+            has_search_ancestor = any(
+                nodes_by_id[anc].tool == "web.search" for anc in valid_ancestors
+            )
+            url_val = node.args.get("url", "")
+            if (
+                has_search_ancestor
+                and isinstance(url_val, str)
+                and not url_val.strip().startswith("$")
+            ):
+                errors.append(
+                    f"Node {node.id!r} (browser.navigate) depends on web.search but uses "
+                    f"hardcoded url {url_val!r}; use a dynamic reference like "
+                    "'$search_results.0.url'"
+                )
+
         # Required params & unexpected params
         for param_name, p_spec in spec.params.items():
             if p_spec.required and param_name not in node.args:

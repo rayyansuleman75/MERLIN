@@ -14,19 +14,21 @@ DEFAULT_MAX_TOKENS = 6000
 MAX_RENDERED_VALUE_CHARS = 120
 MAX_RENDERED_LABEL_CHARS = 120
 
-_TOKEN_CHUNK_RE = re.compile(r"[A-Za-z0-9_]+|[^\s\w]+")
+_TOKEN_CHUNK_RE = re.compile(r"[A-Za-z0-9_]+|\w+|[^\s\w]+")
 _ACTION_STATE_ROLES: frozenset[str] = frozenset({"button", "link", "hyperlink", "menuitem"})
 
 
 def count_tokens(text: str) -> int:
-    """Offline BPE-style token estimator with zero network or external cache dependencies."""
+    """Offline BPE-style token estimator covering ASCII, non-Latin Unicode, and punctuation."""
     if not text:
         return 0
     total = 0
     for tok in _TOKEN_CHUNK_RE.findall(text):
-        if tok[0].isalnum() or tok[0] == "_":
+        first = tok[0]
+        if first.isascii() and (first.isalnum() or first == "_"):
             total += max(1, math.ceil(len(tok) / 6))
         else:
+            # Non-Latin scripts (Urdu/Arabic/CJK) and punctuation tokenize densely.
             total += max(1, math.ceil(len(tok) / 2))
     return total
 
@@ -188,22 +190,30 @@ def render_compact_state(
     element_map: dict[int, ElementRecord] = {}
     truncated = False
 
-    # Always reserve budget for header + [windows] metadata first (CMPT-02).
-    base_lines = [header_line, *meta_lines]
-    if count_tokens("\n".join(base_lines)) > max_tokens:
+    # Always reserve budget for header + [windows] metadata first (CMPT-02), in O(N) time.
+    header_tokens = count_tokens(header_line)
+    meta_pairs = [(m, count_tokens(m)) for m in meta_lines]
+    meta_tokens = sum(tok for _, tok in meta_pairs)
+    if header_tokens + meta_tokens > max_tokens:
         trimmed_meta: list[str] = []
-        for mline in meta_lines:
-            if count_tokens("\n".join([header_line, *trimmed_meta, mline])) <= max_tokens:
+        used_meta = 0
+        for mline, mtok in meta_pairs:
+            if header_tokens + used_meta + mtok <= max_tokens:
                 trimmed_meta.append(mline)
+                used_meta += mtok
         meta_lines = trimmed_meta
+        meta_tokens = used_meta
 
+    running_tokens = header_tokens + meta_tokens
     for elem_idx, elem in enumerate(ordered, start=1):
         line = render_element_line(elem_idx, elem)
+        line_tokens = count_tokens(line)
         marker = f"[truncated {len(ordered) - len(element_lines)} elements]"
-        candidate = "\n".join([header_line, *element_lines, line, marker, *meta_lines])
-        if count_tokens(candidate) <= max_tokens:
+        marker_tokens = count_tokens(marker)
+        if running_tokens + line_tokens + marker_tokens <= max_tokens:
             element_lines.append(line)
             element_map[elem_idx] = elem
+            running_tokens += line_tokens
         else:
             truncated = True
             break

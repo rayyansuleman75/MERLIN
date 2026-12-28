@@ -83,7 +83,7 @@ _JS_EXTRACT_TEXT = """
   if (!root) {
     return { found: false, text: '', total_chars: 0, source: selector || 'body' };
   }
-  const skipTags = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'SVG', 'TEMPLATE']);
+  const skipTags = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'SVG', 'TEMPLATE', 'NAV']);
   const blockTags = new Set([
     'ADDRESS', 'ARTICLE', 'ASIDE', 'BLOCKQUOTE', 'BR', 'DD', 'DIV', 'DL',
     'DT', 'FIELDSET', 'FIGCAPTION', 'FIGURE', 'FOOTER', 'FORM', 'H1', 'H2',
@@ -100,7 +100,20 @@ _JS_EXTRACT_TEXT = """
     }
     if (node.nodeType !== Node.ELEMENT_NODE) return;
     if (skipTags.has(node.tagName)) return;
-    if (node.hasAttribute('hidden') || node.getAttribute('aria-hidden') === 'true') return;
+    if (!selector && (node.tagName === 'ASIDE' || node.tagName === 'FOOTER')) return;
+    if (
+      node.hasAttribute('hidden')
+      || node.getAttribute('aria-hidden') === 'true'
+      || node.getAttribute('role') === 'navigation'
+    ) return;
+    const style = window.getComputedStyle(node);
+    if (style.display === 'none' || style.visibility === 'hidden') return;
+    if (node.tagName === 'DETAILS' && !node.open) {
+      for (const child of node.children) {
+        if (child.tagName === 'SUMMARY') walk(child);
+      }
+      return;
+    }
     const isBlock = blockTags.has(node.tagName);
     if (isBlock) chunks.push('\\n');
     for (const child of node.childNodes) walk(child);
@@ -199,12 +212,27 @@ class WebActuator:
         on_download: Callable[[dict[str, Any]], None] | None = None,
         poll_interval_s: float = 0.1,
         default_scroll_px: int = 500,
-        default_extract_chars: int = 8000,
+        default_extract_chars: int = 12000,
+        max_allowed_extract_chars: int = 20000,
+        ajax_settle_timeout_s: float = 2.5,
+        select_debounce_s: float = 0.75,
+        min_hydrated_chars: int = 80,
+        extract_ready_timeout_s: float = 2.0,
     ) -> None:
         if default_scroll_px < 1:
             raise ValueError("default_scroll_px must be >= 1")
         if default_extract_chars < 1:
             raise ValueError("default_extract_chars must be >= 1")
+        if max_allowed_extract_chars < default_extract_chars:
+            raise ValueError("max_allowed_extract_chars must be >= default_extract_chars")
+        if ajax_settle_timeout_s < 0.0:
+            raise ValueError("ajax_settle_timeout_s must be >= 0")
+        if select_debounce_s < 0.0:
+            raise ValueError("select_debounce_s must be >= 0")
+        if min_hydrated_chars < 0:
+            raise ValueError("min_hydrated_chars must be >= 0")
+        if extract_ready_timeout_s < 0.0:
+            raise ValueError("extract_ready_timeout_s must be >= 0")
         self.manager = manager
         self._artifact_store = artifact_store if artifact_store is not None else ArtifactStore()
         self._run_id = run_id
@@ -215,6 +243,11 @@ class WebActuator:
         self._poll_interval_s = poll_interval_s
         self._default_scroll_px = default_scroll_px
         self._default_extract_chars = default_extract_chars
+        self._max_allowed_extract_chars = max_allowed_extract_chars
+        self._ajax_settle_timeout_s = ajax_settle_timeout_s
+        self._select_debounce_s = select_debounce_s
+        self._min_hydrated_chars = min_hydrated_chars
+        self._extract_ready_timeout_s = extract_ready_timeout_s
         self._listening_page: Page | None = None
         self._pending_downloads: list[asyncio.Task[dict[str, Any]]] = []
         self._saved_downloads: list[dict[str, Any]] = []
@@ -255,7 +288,13 @@ class WebActuator:
             except (PlaywrightError, PlaywrightTimeoutError) as exc:
                 logger.debug("Skipping frame during element lookup: %s", exc)
 
-        raise LookupError(f"Element [data-merlin-id={element_id}] not found in page or frames")
+        try:
+            await main_loc.wait_for(state="attached", timeout=2000.0)
+            return main_loc.first
+        except PlaywrightTimeoutError:
+            raise LookupError(
+                f"Element [data-merlin-id={element_id}] not found in page or frames"
+            ) from None
 
     async def _save_download(self, download: Download) -> dict[str, Any]:
         safe_name = _safe_download_filename(download.suggested_filename)
@@ -322,14 +361,131 @@ class WebActuator:
             # Restore CSS :hover on parent row (e.g. after terminal G1 prompt took focus).
             with contextlib.suppress(PlaywrightError, PlaywrightTimeoutError):
                 await locator.locator("xpath=..").hover(timeout=2000.0)
-        await locator.click()
-        return {"clicked_n": action.n}
+        before_url = page.url
+        is_toggle = bool(
+            await locator.evaluate(
+                "el => el.tagName === 'INPUT' && "
+                "['checkbox', 'radio'].includes((el.getAttribute('type') || '').toLowerCase())"
+            )
+        )
+        pending, saw_request, stop_track = self._track_action_requests(page)
+        try:
+            try:
+                await locator.click(timeout=1500.0 if is_toggle else 30000.0)
+            except PlaywrightTimeoutError as exc:
+                if not is_toggle or "intercepts pointer events" not in str(exc):
+                    raise
+                wrap_lbl = locator.locator("xpath=ancestor::label[1]")
+                if await wrap_lbl.count() > 0:
+                    await wrap_lbl.first.click()
+                else:
+                    clicked_for = bool(
+                        await locator.evaluate(
+                            """el => {
+                                const root = (typeof el.getRootNode === 'function')
+                                  ? el.getRootNode() : document;
+                                if (!el.id || !root || typeof root.querySelector !== 'function') {
+                                  return false;
+                                }
+                                const esc = (typeof CSS !== 'undefined' && CSS.escape)
+                                  ? CSS.escape(el.id) : el.id;
+                                const lbl = root.querySelector(`label[for="${esc}"]`);
+                                if (!lbl) return false;
+                                lbl.click();
+                                return true;
+                            }"""
+                        )
+                    )
+                    if not clicked_for:
+                        raise
+            await self._settle_after_enter(
+                page,
+                pending_requests=pending,
+                saw_request=saw_request,
+                idle_grace_s=self._select_debounce_s if is_toggle else DEFAULT_ENTER_SETTLE_S,
+            )
+        finally:
+            stop_track()
+        return {
+            "clicked_n": action.n,
+            "url": page.url,
+            "navigated": page.url != before_url,
+        }
 
-    async def _settle_after_enter(self, page: Page) -> None:
-        await asyncio.sleep(DEFAULT_ENTER_SETTLE_S)
+    def _track_action_requests(
+        self,
+        page: Page,
+    ) -> tuple[set[Any] | None, list[bool] | None, Callable[[], None]]:
+        if not (hasattr(page, "on") and hasattr(page, "remove_listener")):
+            return None, None, lambda: None
+        page_url = str(getattr(page, "url", ""))
+        page_origin = (
+            page_url.split("/", 3)[:3] if page_url.startswith(("http://", "https://")) else None
+        )
+        pending: set[Any] = set()
+        saw_nav: list[bool] = [False]
+
+        def _on_req(req: Any) -> None:
+            rtype = getattr(req, "resource_type", None)
+            if rtype == "document":
+                saw_nav[0] = True
+                pending.add(req)
+            elif rtype in ("fetch", "xhr"):
+                req_url = str(getattr(req, "url", ""))
+                if page_origin is None or req_url.split("/", 3)[:3] == page_origin:
+                    pending.add(req)
+
+        def _on_done(req: Any) -> None:
+            pending.discard(req)
+
+        page.on("request", _on_req)
+        page.on("requestfinished", _on_done)
+        page.on("requestfailed", _on_done)
+
+        def _stop() -> None:
+            page.remove_listener("request", _on_req)
+            page.remove_listener("requestfinished", _on_done)
+            page.remove_listener("requestfailed", _on_done)
+
+        return pending, saw_nav, _stop
+
+    async def _settle_after_enter(
+        self,
+        page: Page,
+        *,
+        pending_requests: set[Any] | None = None,
+        saw_request: list[bool] | None = None,
+        idle_grace_s: float = DEFAULT_ENTER_SETTLE_S,
+    ) -> None:
+        if saw_request is None:
+            await asyncio.sleep(idle_grace_s)
+        else:
+            grace_deadline = time.monotonic() + idle_grace_s
+            while not saw_request[0] and time.monotonic() < grace_deadline:
+                await asyncio.sleep(min(0.05, self._poll_interval_s))
+        if pending_requests is None:
+            with contextlib.suppress(PlaywrightTimeoutError):
+                await page.wait_for_load_state(
+                    "domcontentloaded", timeout=DEFAULT_ENTER_NAV_TIMEOUT_MS
+                )
+            with contextlib.suppress(PlaywrightTimeoutError):
+                await page.wait_for_load_state(
+                    "networkidle", timeout=self._ajax_settle_timeout_s * 1000.0
+                )
+            return
+        deadline = time.monotonic() + self._ajax_settle_timeout_s
+        while pending_requests and time.monotonic() < deadline:
+            await asyncio.sleep(self._poll_interval_s)
         with contextlib.suppress(PlaywrightTimeoutError):
             await page.wait_for_load_state(
                 "domcontentloaded", timeout=DEFAULT_ENTER_NAV_TIMEOUT_MS
+            )
+        if pending_requests:
+            logger.debug(
+                "settle timed out with %d request(s) pending (saw_nav=%s url=%s)",
+                len(pending_requests),
+                saw_request[0] if saw_request is not None else None,
+                page.url,
             )
 
     async def _read_locator_value(self, locator: Locator) -> str:
@@ -356,8 +512,14 @@ class WebActuator:
         read_back = await self._read_locator_value(locator)
         read_back_matched = read_back == action.text
         if action.press_enter:
-            await locator.press("Enter")
-            await self._settle_after_enter(page)
+            pending, saw_request, stop_track = self._track_action_requests(page)
+            try:
+                await locator.press("Enter")
+                await self._settle_after_enter(
+                    page, pending_requests=pending, saw_request=saw_request
+                )
+            finally:
+                stop_track()
         return {
             "typed_n": action.n,
             "length": len(action.text),
@@ -378,15 +540,40 @@ class WebActuator:
             }""",
             action.option,
         )
-        if match_by == "label":
-            selected = await locator.select_option(label=action.option)
-        elif match_by == "value":
-            selected = await locator.select_option(value=action.option)
-        else:
-            raise ValueError(
-                f"Option {action.option!r} not found in <select> element {action.n}"
+        before_url = page.url
+        pending, saw_request, stop_track = self._track_action_requests(page)
+        try:
+            if match_by == "label":
+                selected = await locator.select_option(label=action.option)
+            elif match_by == "value":
+                selected = await locator.select_option(value=action.option)
+            else:
+                raise ValueError(
+                    f"Option {action.option!r} not found in <select> element {action.n}"
+                )
+            current_val: str | None = None
+            with contextlib.suppress(PlaywrightError):
+                current_val = str(await locator.evaluate("el => el.value"))
+            await self._settle_after_enter(
+                page,
+                pending_requests=pending,
+                saw_request=saw_request,
+                idle_grace_s=self._select_debounce_s,
             )
-        return {"selected_n": action.n, "option": action.option, "values": selected}
+        finally:
+            stop_track()
+        navigated = page.url != before_url
+        selection_verified = bool(selected) and (
+            (current_val is not None and current_val in selected) or navigated
+        )
+        return {
+            "selected_n": action.n,
+            "option": action.option,
+            "values": selected,
+            "url": page.url,
+            "navigated": navigated,
+            "selection_verified": selection_verified,
+        }
 
     async def read(self, action: ReadAction) -> dict[str, Any]:
         page = await self._get_page()
@@ -461,35 +648,75 @@ class WebActuator:
         selector: str | None = None,
     ) -> dict[str, Any]:
         """Extract visible readable text from HTML5 landmarks without DOM mutation."""
-        cap = max_chars if max_chars is not None else self._default_extract_chars
-        if cap < 1:
+        requested_cap = max_chars if max_chars is not None else self._default_extract_chars
+        if requested_cap < 1:
             raise ValueError("max_chars must be >= 1")
+        cap = min(requested_cap, self._max_allowed_extract_chars)
+        if cap < requested_cap:
+            logger.warning("Clamping extract_text max_chars=%d -> %d", requested_cap, cap)
         page = await self._get_page()
-        with contextlib.suppress(PlaywrightTimeoutError):
-            await page.wait_for_load_state(
-                "domcontentloaded", timeout=DEFAULT_ENTER_NAV_TIMEOUT_MS
-            )
-        raw: dict[str, Any]
-        try:
-            raw = await page.evaluate(_JS_EXTRACT_TEXT, [selector, cap])
-        except PlaywrightError as exc:
-            if "Execution context was destroyed" not in str(exc):
-                raise
+        raw: dict[str, Any] = {"found": False, "text": "", "total_chars": 0, "source": "body"}
+        for attempt in range(3):
             with contextlib.suppress(PlaywrightTimeoutError):
                 await page.wait_for_load_state(
                     "domcontentloaded", timeout=DEFAULT_ENTER_NAV_TIMEOUT_MS
                 )
-            raw = await page.evaluate(_JS_EXTRACT_TEXT, [selector, cap])
+            try:
+                raw = await page.evaluate(_JS_EXTRACT_TEXT, [selector, cap])
+            except PlaywrightError as exc:
+                if "Execution context was destroyed" not in str(exc) or attempt == 2:
+                    raise
+                await asyncio.sleep(0.25)
+                continue
+            if bool(raw.get("found", False)) or selector is not None or attempt == 2:
+                break
+            await asyncio.sleep(0.25)
         if not bool(raw.get("found", False)):
             raise LookupError(f"extract_text selector not found: {selector!r}")
         text = str(raw["text"])
+        total_chars = int(raw["total_chars"])
+        truncated = bool(raw["truncated"])
+        if (
+            selector is None
+            and raw.get("source") == "main"
+            and self._min_hydrated_chars > 0
+            and self._extract_ready_timeout_s > 0.0
+            and len(text.strip()) < self._min_hydrated_chars
+        ):
+            deadline = time.monotonic() + self._extract_ready_timeout_s
+            while time.monotonic() < deadline:
+                await asyncio.sleep(self._poll_interval_s)
+                with contextlib.suppress(PlaywrightError):
+                    retry_raw = await page.evaluate(_JS_EXTRACT_TEXT, [selector, cap])
+                    if bool(retry_raw.get("found", False)):
+                        raw = retry_raw
+                        text = str(raw["text"])
+                        total_chars = int(raw["total_chars"])
+                        truncated = bool(raw["truncated"])
+                        if len(text.strip()) >= self._min_hydrated_chars:
+                            break
+            if len(text.strip()) < self._min_hydrated_chars:
+                logger.debug(
+                    "extract_text main remained short after %.2fs (%d chars) on %s",
+                    self._extract_ready_timeout_s,
+                    len(text.strip()),
+                    page.url,
+                )
+        if truncated:
+            logger.warning(
+                "extract_text truncated on %s: %d/%d chars (source=%s)",
+                page.url,
+                len(text),
+                total_chars,
+                raw["source"],
+            )
         return {
             "url": page.url,
             "title": await page.title(),
             "text": text,
             "char_count": len(text),
-            "total_chars": int(raw["total_chars"]),
-            "truncated": bool(raw["truncated"]),
+            "total_chars": total_chars,
+            "truncated": truncated,
             "source_selector": str(raw["source"]),
         }
 

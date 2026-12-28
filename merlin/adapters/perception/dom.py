@@ -8,9 +8,22 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from playwright.async_api import Browser, BrowserContext, Page, Playwright, async_playwright
+from playwright.async_api import (
+    Browser,
+    BrowserContext,
+    Locator,
+    Page,
+    Playwright,
+    async_playwright,
+)
 
 from merlin.core.compact import CompactPageState, ElementRecord
+
+DEFAULT_SENSITIVE_MASK_SELECTORS: tuple[str, ...] = (
+    'input[type="password"]',
+    'input[autocomplete^="cc-"]',
+    'input[autocomplete="one-time-code"]',
+)
 
 # Native JavaScript walker executed inside Chromium V8 (DOM-02, DOM-03).
 # Pierces open Shadow DOM and same-origin iframes, stamps data-merlin-id,
@@ -20,21 +33,35 @@ _JS_WALKER_SCRIPT = """
   const elements = [];
   let currentId = 1;
 
-  // Clean any previous stamps
-  document.querySelectorAll('[data-merlin-id]').forEach(el => el.removeAttribute('data-merlin-id'));
+  // Clean previous stamps recursively across main DOM, open Shadow DOM, and same-origin iframes
+  function clearStamps(root) {
+    if (!root || !root.querySelectorAll) return;
+    root.querySelectorAll('[data-merlin-id]').forEach(el => el.removeAttribute('data-merlin-id'));
+    root.querySelectorAll('*').forEach(el => {
+      if (el.shadowRoot) clearStamps(el.shadowRoot);
+      if (el.tagName === 'IFRAME') {
+        try {
+          const doc = el.contentDocument || (el.contentWindow && el.contentWindow.document);
+          if (doc) clearStamps(doc);
+        } catch (e) {
+          // Cross-origin iframe blocked by browser security boundary
+        }
+      }
+    });
+  }
+  clearStamps(document);
 
-  function isVisible(el) {
-    if (!el || el.nodeType !== Node.ELEMENT_NODE) return false;
-    const style = window.getComputedStyle(el);
-    if (style.display === 'none' || style.visibility === 'hidden') {
-      return false;
-    }
+  function shouldPruneSubtree(el, style) {
+    if (!el || el.nodeType !== Node.ELEMENT_NODE) return true;
+    if (style.display === 'none') return true;
     const inputType = (el.getAttribute('type') || '').toLowerCase();
     const isStyledToggle =
       el.tagName === 'INPUT' && (inputType === 'checkbox' || inputType === 'radio');
-    if (style.opacity === '0' && !isStyledToggle) {
-      return false;
-    }
+    return style.opacity === '0' && !isStyledToggle;
+  }
+
+  function isElementRenderable(el, style) {
+    if (style.visibility === 'hidden' || style.display === 'contents') return false;
     const rect = el.getBoundingClientRect();
     return rect.width > 0 && rect.height > 0;
   }
@@ -43,19 +70,49 @@ _JS_WALKER_SCRIPT = """
     const ariaLabel = el.getAttribute('aria-label');
     if (ariaLabel && ariaLabel.trim()) return ariaLabel.trim();
 
+    const root = (typeof el.getRootNode === 'function') ? el.getRootNode() : document;
+    const lookupById = (id) => {
+      if (!id || !root) return null;
+      if (typeof root.getElementById === 'function') return root.getElementById(id);
+      if (typeof root.querySelector === 'function' && typeof CSS !== 'undefined') {
+        return root.querySelector('#' + CSS.escape(id));
+      }
+      return null;
+    };
+
+    const readableText = (node) => {
+      if (!node) return '';
+      if (typeof node.innerText === 'string' && node.innerText.trim()) {
+        return node.innerText.trim();
+      }
+      if (!node.querySelector || !node.querySelector('style, script')) {
+        return (node.textContent || '').trim();
+      }
+      const clone = node.cloneNode(true);
+      clone.querySelectorAll('style, script').forEach(s => s.remove());
+      return (clone.textContent || '').trim();
+    };
+
     const ariaLabelledBy = el.getAttribute('aria-labelledby');
     if (ariaLabelledBy) {
-      const labelElem = document.getElementById(ariaLabelledBy);
-      if (labelElem && labelElem.textContent && labelElem.textContent.trim()) {
-        return labelElem.textContent.trim();
-      }
+      const parts = ariaLabelledBy
+        .split(/\\s+/)
+        .map(id => readableText(lookupById(id)))
+        .filter(Boolean);
+      if (parts.length > 0) return parts.join(' ');
     }
 
-    if (el.id) {
-      const labelTag = document.querySelector(`label[for="${el.id}"]`);
-      if (labelTag && labelTag.textContent && labelTag.textContent.trim()) {
-        return labelTag.textContent.trim();
-      }
+    if (el.id && root && typeof root.querySelector === 'function') {
+      const escapedId = (typeof CSS !== 'undefined' && CSS.escape) ? CSS.escape(el.id) : el.id;
+      const labelTag = root.querySelector(`label[for="${escapedId}"]`);
+      const lblTxt = readableText(labelTag);
+      if (lblTxt) return lblTxt;
+    }
+
+    const wrapLabel = (typeof el.closest === 'function') ? el.closest('label') : null;
+    if (wrapLabel) {
+      const wrapText = readableText(wrapLabel);
+      if (wrapText) return wrapText;
     }
 
     const placeholder = el.getAttribute('placeholder');
@@ -64,17 +121,25 @@ _JS_WALKER_SCRIPT = """
     const title = el.getAttribute('title');
     if (title && title.trim()) return title.trim();
 
-    // For buttons and links, use direct text
-    if (['BUTTON', 'A'].includes(el.tagName)) {
-      const text = el.innerText || el.textContent;
-      if (text && text.trim()) return text.trim();
+    const inputType = (el.getAttribute('type') || '').toLowerCase();
+    if (el.tagName === 'INPUT' && ['button', 'submit', 'reset'].includes(inputType)) {
+      const btnVal = (el.value || '').trim();
+      if (btnVal) return btnVal;
+    }
+
+    if (['BUTTON', 'A', 'SUMMARY'].includes(el.tagName)) {
+      const text = readableText(el);
+      if (text) return text;
     }
 
     return '';
   }
 
   function inspectNode(el) {
-    if (!isVisible(el)) return;
+    if (!el || el.nodeType !== Node.ELEMENT_NODE) return;
+    const style = window.getComputedStyle(el);
+    if (shouldPruneSubtree(el, style)) return;
+    const canEmit = isElementRenderable(el, style);
 
     const tag = el.tagName.toUpperCase();
     const type = (el.getAttribute('type') || '').toLowerCase();
@@ -88,39 +153,47 @@ _JS_WALKER_SCRIPT = """
     let checked = null;
     let expanded = null;
 
-    const isBtn = tag === 'BUTTON' || roleAttr === 'button';
-    const isInputBtn = tag === 'INPUT' && ['button', 'submit', 'reset'].includes(type);
-    if (isBtn || isInputBtn) {
-      role = 'button';
-      interactive = true;
-    } else if (tag === 'A' && el.hasAttribute('href')) {
-      role = 'link';
-      interactive = true;
-      value = el.getAttribute('href');
-    } else if (tag === 'INPUT') {
-      if (type === 'password') {
+    if (canEmit) {
+      const isBtn = tag === 'BUTTON' || tag === 'SUMMARY' || roleAttr === 'button';
+      const isInputBtn = tag === 'INPUT' && ['button', 'submit', 'reset'].includes(type);
+      if (isBtn || isInputBtn) {
+        role = 'button';
+        interactive = true;
+        if (tag === 'SUMMARY') {
+          const parentDetails = el.closest && el.closest('details');
+          if (parentDetails) expanded = Boolean(parentDetails.open);
+        } else if (el.hasAttribute('aria-expanded')) {
+          expanded = el.getAttribute('aria-expanded') === 'true';
+        }
+      } else if (tag === 'A' && el.hasAttribute('href')) {
+        role = 'link';
+        interactive = true;
+        value = el.getAttribute('href');
+      } else if (tag === 'INPUT') {
+        if (type === 'password') {
+          role = 'input';
+          interactive = true;
+          isPassword = true;
+          value = el.value || '';
+        } else if (['checkbox', 'radio'].includes(type)) {
+          role = type;
+          interactive = true;
+          checked = el.checked;
+        } else if (!['hidden', 'button', 'submit', 'reset'].includes(type)) {
+          role = 'input';
+          interactive = true;
+          value = el.value || '';
+        }
+      } else if (tag === 'TEXTAREA') {
         role = 'input';
         interactive = true;
-        isPassword = true;
         value = el.value || '';
-      } else if (['checkbox', 'radio'].includes(type)) {
-        role = type;
+      } else if (tag === 'SELECT') {
+        role = 'select';
         interactive = true;
-        checked = el.checked;
-      } else if (!['hidden', 'button', 'submit', 'reset'].includes(type)) {
-        role = 'input';
-        interactive = true;
+        options = Array.from(el.options).map(o => o.text.trim() || o.value.trim());
         value = el.value || '';
       }
-    } else if (tag === 'TEXTAREA') {
-      role = 'input';
-      interactive = true;
-      value = el.value || '';
-    } else if (tag === 'SELECT') {
-      role = 'select';
-      interactive = true;
-      options = Array.from(el.options).map(o => o.text.trim() || o.value.trim());
-      value = el.value || '';
     }
 
     if (interactive && role) {
@@ -168,6 +241,14 @@ _JS_WALKER_SCRIPT = """
       } catch (e) {
         // Cross-origin iframe blocked by security boundary
       }
+    }
+
+    // Do not expose hidden body controls inside a collapsed <details> accordion.
+    if (tag === 'DETAILS' && !el.open) {
+      Array.from(el.children)
+        .filter(child => child.tagName && child.tagName.toUpperCase() === 'SUMMARY')
+        .forEach(inspectNode);
+      return;
     }
 
     // Traverse child nodes
@@ -229,10 +310,20 @@ class PlaywrightManager:
         *,
         full_page: bool = True,
         region: tuple[int, int, int, int] | None = None,
+        mask_sensitive: bool = True,
+        extra_mask_selectors: tuple[str, ...] = (),
     ) -> Path:
-        """Capture full-page or cropped region (x, y, width, height) screenshot."""
+        """Capture full-page or region screenshot masking password/card/OTP fields (SEC-1)."""
         p = await self.page()
         destination.parent.mkdir(parents=True, exist_ok=True)
+        masks: list[Locator] = (
+            [
+                p.locator(sel)
+                for sel in (*DEFAULT_SENSITIVE_MASK_SELECTORS, *extra_mask_selectors)
+            ]
+            if mask_sensitive
+            else []
+        )
         if region is not None:
             x, y, width, height = region
             if x < 0 or y < 0 or width <= 0 or height <= 0:
@@ -241,9 +332,10 @@ class PlaywrightManager:
                 path=str(destination),
                 full_page=False,
                 clip={"x": x, "y": y, "width": width, "height": height},
+                mask=masks,
             )
         else:
-            await p.screenshot(path=str(destination), full_page=full_page)
+            await p.screenshot(path=str(destination), full_page=full_page, mask=masks)
         return destination
 
     async def close(self) -> None:

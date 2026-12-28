@@ -55,6 +55,7 @@ def _mock_router(db_path: Path, reply: str) -> ModelRouter:
             "decide": "small",
             "extract": "small",
             "compact": "small",
+            "long_context": "large",
             "plan": "large",
             "replan": "large",
             "vision": "vision",
@@ -69,12 +70,28 @@ def _mock_router(db_path: Path, reply: str) -> ModelRouter:
                 roles=("compact", "decide", "extract"),
                 priority=1,
             ),
+            ProviderConfig(
+                id="mock-large",
+                adapter="mock",
+                api_key_env="MOCK_KEY",
+                model="mock-l",
+                tier="large",
+                roles=("plan", "replan", "long_context"),
+                priority=1,
+            ),
         ),
     )
-    mock = DeterministicMockProvider(
+    m_small = DeterministicMockProvider(
         [MockStep(content=reply)], provider_id="mock-small", model="mock-s"
     )
-    return ModelRouter(cfg, CallLedger(db_path), adapters={"mock-small": mock})
+    m_large = DeterministicMockProvider(
+        [MockStep(content=reply)], provider_id="mock-large", model="mock-l"
+    )
+    return ModelRouter(
+        cfg,
+        CallLedger(db_path),
+        adapters={"mock-small": m_small, "mock-large": m_large},
+    )
 
 
 def test_cli04_status_kill_and_resume_commands(tmp_path: Path) -> None:
@@ -420,3 +437,167 @@ async def test_tavily_wikipedia_search_grounding_collision_and_notify(tmp_path: 
     dst.write_text("b", encoding="utf-8")
     with pytest.raises(CollisionError):
         await execs["fs.copy"]({"src": str(src), "dst": str(dst), "collision": "ask"})
+
+
+async def test_xls_write_extracts_prose_with_fenced_or_unfenced_json(tmp_path: Path) -> None:
+    execs = build_default_tool_executors()
+
+    fenced_prose = (
+        "Only 12 shoes found.\n\n"
+        '```json\n[{"name": "Bata - Men", "price": "Rs.699.00"}]\n```\n'
+        "End of list."
+    )
+    out1 = tmp_path / "fenced.csv"
+    await execs["xls.write"]({"file_path": str(out1), "rows": fenced_prose})
+    assert "Bata - Men,Rs.699.00" in out1.read_text(encoding="utf-8-sig")
+
+    unfenced_prose = (
+        "Note [1]: fewer than 25 items.\n\n"
+        '[{"name": "Northstar - Men", "price": "Rs.2,449.00"}]'
+    )
+    out2 = tmp_path / "unfenced.csv"
+    await execs["xls.write"]({"file_path": str(out2), "rows": unfenced_prose})
+    assert "Northstar - Men" in out2.read_text(encoding="utf-8-sig")
+
+    with pytest.raises(ValueError, match="valid JSON list"):
+        await execs["xls.write"](
+            {"file_path": str(tmp_path / "bad.csv"), "rows": 'Broken: [{"name": "Cut'}
+        )
+
+
+async def test_router_missing_role_raises_key_error_without_fallback(tmp_path: Path) -> None:
+    cfg = PoolConfig.model_construct(
+        role_to_tier={"decide": "small", "plan": "large"},
+        providers=(
+            ProviderConfig(
+                id="mock-large",
+                adapter="mock",
+                api_key_env="MOCK_KEY",
+                model="mock-l",
+                tier="large",
+                roles=("long_context", "plan"),
+                priority=1,
+            ),
+        ),
+    )
+    mock = DeterministicMockProvider(
+        [MockStep(content="ok")], provider_id="mock-large", model="mock-l"
+    )
+    router = ModelRouter(
+        cfg, CallLedger(tmp_path / "missing_role.db"), adapters={"mock-large": mock}
+    )
+    with pytest.raises(KeyError, match="long_context"):
+        await llm_summarize(router, "Dense catalog text")
+
+
+def test_cli_resume_without_kernel_factory_wires_default_runtime(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from io import StringIO
+    from types import SimpleNamespace
+
+    from merlin.core.loop import RunReport
+
+    db_path = tmp_path / "resume_default.db"
+    AuditStore(db_path)
+    plan_file = tmp_path / "resume_plan.json"
+    plan_file.write_text(
+        RunPlan(plan_id="p-res", task_text="resume without factory", steps=()).model_dump_json(),
+        encoding="utf-8",
+    )
+
+    cfg = PoolConfig(
+        role_to_tier={
+            "decide": "small",
+            "extract": "small",
+            "compact": "small",
+            "long_context": "large",
+            "plan": "large",
+            "replan": "large",
+            "vision": "vision",
+        },
+        providers=(
+            ProviderConfig(
+                id="mock-small",
+                adapter="mock",
+                api_key_env="MOCK_KEY",
+                model="mock-s",
+                tier="small",
+                roles=("compact", "decide", "extract"),
+                priority=1,
+            ),
+            ProviderConfig(
+                id="mock-large",
+                adapter="mock",
+                api_key_env="MOCK_KEY",
+                model="mock-l",
+                tier="large",
+                roles=("long_context", "plan", "replan"),
+                priority=1,
+            ),
+        ),
+    )
+
+    state = {"built": 0, "closed": False}
+
+    class _DummyRuntime:
+        async def perceive(self) -> CompactPageState:
+            return CompactPageState(title="t", url="https://example.com", mode="dom")
+
+        async def decide(self, _s: PlanStep, _r: RenderedCompactState) -> Action:
+            return ClickAction(n=1)
+
+        async def act(self, _a: Action, _i: int) -> ResultEnvelope:
+            return ResultEnvelope(action_id="a", verb="click", success=True, latency_ms=1.0)
+
+        async def probe(self) -> Any:
+            return None
+
+        async def capture_gate_screenshot(self, _r: str, _s: int, _k: str) -> str | None:
+            return None
+
+        async def close(self) -> None:
+            state["closed"] = True
+
+    def _fake_build_live_runtime(**_kwargs: Any) -> Any:
+        state["built"] += 1
+        return SimpleNamespace(runtime=_DummyRuntime())
+
+    async def _fake_resume_plan(self: KernelLoop, *, run_id: str, plan: RunPlan) -> RunReport:
+        return RunReport(
+            run_id=run_id,
+            task_text=plan.task_text,
+            status="COMPLETED",
+            steps_total=0,
+            steps_completed=0,
+            steps_failed=0,
+            last_verified_step_index=None,
+            checkpoint_saved=True,
+            summary="resumed via default factory",
+            trajectory_count=0,
+            duration_ms=1.0,
+        )
+
+    monkeypatch.setattr("merlin.clients.cli.app.load_pool_config", lambda: cfg)
+    monkeypatch.setattr("merlin.clients.cli.app.build_live_runtime", _fake_build_live_runtime)
+    monkeypatch.setattr("merlin.clients.cli.app.KernelLoop.resume_plan", _fake_resume_plan)
+
+    out = StringIO()
+    code = cli_main(
+        [
+            "resume",
+            "--run-id",
+            "r-default",
+            "--plan-file",
+            str(plan_file),
+            "--db",
+            str(db_path),
+        ],
+        stream=out,
+        input_fn=lambda _p: "",
+    )
+    assert code == 0
+    assert state["built"] == 1
+    assert state["closed"] is True
+    assert "No runtime adapter factory wired" not in out.getvalue()
+    assert "REPORT [COMPLETED]" in out.getvalue()

@@ -42,7 +42,7 @@ from merlin.core.planning.planner import clarify_if_ambiguous
 from merlin.core.playbook import PlaybookError
 from merlin.core.replay import ReplayExecutor, ReplayReport
 from merlin.evals.live_adapter import build_live_runtime
-from merlin.pool import CallLedger, ModelRouter, load_pool_config
+from merlin.pool import CallLedger, ModelRouter, PoolError, load_pool_config
 from merlin.runtime import (
     MultiBodyRuntime,
     UnsupportedLiveToolError,
@@ -298,6 +298,14 @@ async def run_live_task(
             )
             renderer._write(f"PLAN VALIDATION FAILED: {exc}")
             return 1
+        except PoolError as exc:
+            audit.finish_run(
+                run_id=run_id,
+                status="FAILED",
+                report_json=json.dumps({"error": f"{type(exc).__name__}: {exc}"}),
+            )
+            renderer._write(f"MODEL POOL ERROR: {exc}")
+            return 1
         renderer.render_plan(planned)
         if isinstance(planned, BlockedPlan):
             for entry in active_router.ledger.list_entries():
@@ -328,18 +336,28 @@ async def run_live_task(
             run_id=run_id,
         )
         runtime = stack.runtime
-        live_report = await execute_live_dag(
-            planned,
-            active_registry,
-            runtime,
-            audit_store=audit,
-            gate_queue=gates,
-            checkpoint_store=checkpoints,
-            kill_switch=kill_switch,
-            run_id=run_id,
-            pre_run_request_ids=(req_id,),
-            on_event=renderer.handle_event,
-        )
+        try:
+            live_report = await execute_live_dag(
+                planned,
+                active_registry,
+                runtime,
+                audit_store=audit,
+                gate_queue=gates,
+                checkpoint_store=checkpoints,
+                kill_switch=kill_switch,
+                run_id=run_id,
+                pre_run_request_ids=(req_id,),
+                on_event=renderer.handle_event,
+            )
+        except PoolError as exc:
+            if audit.get_run_record(run_id).status == "RUNNING":
+                audit.finish_run(
+                    run_id=run_id,
+                    status="FAILED",
+                    report_json=json.dumps({"error": f"{type(exc).__name__}: {exc}"}),
+                )
+            renderer._write(f"MODEL POOL ERROR: {exc}")
+            return 1
     except BaseException as exc:
         if audit.get_run_record(run_id).status == "RUNNING":
             terminal = (
@@ -660,11 +678,6 @@ def main(
         except CliInputError as exc:
             renderer._write(f"INPUT ERROR: {exc}")
             return 1
-        if kernel_factory is None:
-            renderer._write(
-                "No runtime adapter factory wired; supply kernel_factory to resume a RunPlan."
-            )
-            return 1
 
         async def _do_resume() -> RunReport:
             audit = AuditStore(args.db)
@@ -685,8 +698,52 @@ def main(
             )
             checkpoints = CheckpointStore(args.db)
             kill_switch = KillSwitch()
-            loop = kernel_factory(audit, gates, checkpoints, kill_switch, renderer)
-            report = await loop.resume_plan(run_id=args.run_id, plan=plan)
+            if kernel_factory is not None:
+                loop = kernel_factory(audit, gates, checkpoints, kill_switch, renderer)
+                report = await loop.resume_plan(run_id=args.run_id, plan=plan)
+                renderer.render_report(report)
+                return report
+
+            active_router = (
+                router
+                if router is not None
+                else ModelRouter(load_pool_config(), CallLedger(args.db))
+            )
+            stack = build_live_runtime(
+                db_path=args.db,
+                router=active_router,
+                gate_queue=gates,
+                headless=True,
+                run_id=args.run_id,
+            )
+            runtime = stack.runtime
+            loop = KernelLoop(
+                audit_store=audit,
+                gate_queue=gates,
+                checkpoint_store=checkpoints,
+                kill_switch=kill_switch,
+                perceive=runtime.perceive,
+                decide=runtime.decide,
+                act=runtime.act,
+                probe=runtime.probe,
+                on_event=renderer.handle_event,
+                screenshot_on_gate=runtime.capture_gate_screenshot,
+            )
+            stop_gate = asyncio.Event()
+            gate_task = asyncio.create_task(
+                run_gate_prompt_loop(
+                    gates,
+                    stop_event=stop_gate,
+                    stream=stream,
+                    input_fn=input_fn,
+                )
+            )
+            try:
+                report = await loop.resume_plan(run_id=args.run_id, plan=plan)
+            finally:
+                stop_gate.set()
+                await gate_task
+                await runtime.close()
             renderer.render_report(report)
             return report
 
@@ -695,6 +752,9 @@ def main(
         except KeyError as exc:
             out_stream.write(f"ERROR: {exc}\n")
             out_stream.flush()
+            return 1
+        except PoolError as exc:
+            renderer._write(f"MODEL POOL ERROR: {exc}")
             return 1
         return 0 if resume_report.status == "COMPLETED" else 1
 
