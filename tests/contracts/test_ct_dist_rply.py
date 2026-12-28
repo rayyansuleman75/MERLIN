@@ -406,3 +406,256 @@ async def test_ct_dist_m31_hardening_recovered_runs_fu03_redacted_pw_and_inv2_au
     )
     assert bad_proc.returncode == 1
     assert "bad_literal_pb.json" in bad_proc.stdout
+
+
+def test_ct_rply_m32_rebind_3_row_files_and_stats_cli_surface(tmp_path: Path) -> None:
+    """M3.2 (RPLY-02, RPLY-03): 3 row-files (.csv/.json) + stats persistence & playbook-stats."""
+    import io
+    import json
+
+    from merlin.clients.cli import main as cli_main
+    from merlin.core.loop import TrajectoryEntry
+    from merlin.core.replay import ReplayExecutor
+
+    pb = distill_trajectory(
+        run_id="rply-m32-src",
+        name="m32_multi_row_pb",
+        entries=(
+            TrajectoryEntry(
+                run_id="rply-m32-src",
+                step_index=0,
+                compact_state="[PAGE]",
+                action_json=TypeAction(n=1, text="SEED_ACCT").model_dump_json(),
+                verify_passed=True,
+                verify_reason="ok",
+            ),
+            TrajectoryEntry(
+                run_id="rply-m32-src",
+                step_index=1,
+                compact_state="[PAGE]",
+                action_json=ClickAction(n=2).model_dump_json(),
+                verify_passed=True,
+                verify_reason="ok",
+                gate_id="rply-m32-src-s1-G1",
+            ),
+        ),
+        verifications=(ValueMatchesSpec(expected="SEED_ACCT"), None),
+        param_bindings={"SEED_ACCT": "row.acct"},
+        strict_parameterization=True,
+    )
+
+    pb_dir = tmp_path / "pbs"
+    pb_path = PlaybookStore(pb_dir).save(pb)
+
+    f1 = tmp_path / "batch1.csv"
+    f1.write_text("acct\nACC-01\nACC-02\n", encoding="utf-8")
+    f2 = tmp_path / "batch2.json"
+    f2.write_text(json.dumps([{"acct": "ACC-03"}, {"acct": "ACC-04"}]), encoding="utf-8")
+    f3 = tmp_path / "batch3.csv"
+    f3.write_text("acct\nACC-05\n", encoding="utf-8")
+
+    db_path = tmp_path / "m32.db"
+    ledger = CallLedger(db_path)
+    seen_accts: list[str] = []
+    cur_val = [""]
+
+    def replay_factory(
+        audit: AuditStore,
+        gates: GateQueue,
+        kill: KillSwitch,
+        _renderer: object,
+    ) -> ReplayExecutor:
+        async def act(action: object, idx: int) -> ResultEnvelope:
+            if isinstance(action, TypeAction):
+                cur_val[0] = action.text
+                seen_accts.append(action.text)
+                return ResultEnvelope(
+                    action_id=f"a-{idx}", verb="type", success=True, latency_ms=0.5
+                )
+            return ResultEnvelope(
+                action_id=f"a-{idx}", verb="click", success=True, latency_ms=0.5
+            )
+
+        async def probe() -> ObservationContext:
+            return ObservationContext(last_value=cur_val[0])
+
+        def _approve(ev: str, p: dict[str, object]) -> None:
+            if ev == "gate_wait":
+                gates.submit_decision(
+                    GateDecision(
+                        gate_id=str(p["gate_id"]),
+                        outcome="approve",
+                        decided_by="op",
+                        channel="cli",
+                    )
+                )
+
+        return ReplayExecutor(
+            audit_store=audit,
+            gate_queue=gates,
+            kill_switch=kill,
+            act=act,
+            probe=probe,
+            on_event=_approve,
+            poll_interval_s=0.01,
+            poll_timeout_s=0.2,
+        )
+
+    ledger_before = len(ledger.list_entries())
+    for row_file in (f1, f2, f3):
+        out = io.StringIO()
+        code = cli_main(
+            [
+                "replay",
+                "--playbook",
+                str(pb_path),
+                "--rows-file",
+                str(row_file),
+                "--db",
+                str(db_path),
+            ],
+            stream=out,
+            replay_factory=replay_factory,
+        )
+        assert code == 0
+        text = out.getvalue()
+        assert "llm_calls=0" in text
+        assert "stats=runs:" in text
+
+    assert seen_accts == ["ACC-01", "ACC-02", "ACC-03", "ACC-04", "ACC-05"]
+    assert len(ledger.list_entries()) == ledger_before
+
+    reloaded = PlaybookStore(pb_dir).load(pb_path)
+    assert reloaded.provenance.stats.runs == 5
+    assert reloaded.provenance.stats.fails == 0
+    stats_out = io.StringIO()
+    assert cli_main(["playbook-stats", "--playbook", str(pb_path)], stream=stats_out) == 0
+    assert "m32_multi_row_pb" in stats_out.getvalue()
+
+    bad_f = tmp_path / "bad.csv"
+    bad_f.write_text("wrong_col\nX\n", encoding="utf-8")
+    err_out = io.StringIO()
+    assert (
+        cli_main(
+            [
+                "replay",
+                "--playbook",
+                str(pb_path),
+                "--rows-file",
+                str(bad_f),
+                "--db",
+                str(db_path),
+            ],
+            stream=err_out,
+            replay_factory=replay_factory,
+        )
+        == 1
+    )
+    assert "INPUT ERROR" in err_out.getvalue()
+    assert PlaybookStore(pb_dir).load(pb_path).provenance.stats.fails == 1
+
+
+async def test_ct_rply_m32_lazy_vs_always_perceive_and_p50_latency(tmp_path: Path) -> None:
+    """M3.2 (RPLY-04, FU-04): lazy perceive gates only; always perceives all; p50 tracked."""
+    from merlin.core.loop import TrajectoryEntry
+    from merlin.core.replay import ReplayExecutor
+
+    pb = distill_trajectory(
+        run_id="rply-m32-lat",
+        name="m32_latency_pb",
+        entries=(
+            TrajectoryEntry(
+                run_id="rply-m32-lat",
+                step_index=0,
+                compact_state="[PAGE]",
+                action_json=TypeAction(n=1, text="SEED_ACCT").model_dump_json(),
+                verify_passed=True,
+                verify_reason="ok",
+            ),
+            TrajectoryEntry(
+                run_id="rply-m32-lat",
+                step_index=1,
+                compact_state="[PAGE]",
+                action_json=ClickAction(n=2).model_dump_json(),
+                verify_passed=True,
+                verify_reason="ok",
+                gate_id="rply-m32-lat-s1-G1",
+            ),
+        ),
+        verifications=(ValueMatchesSpec(expected="SEED_ACCT"), None),
+        param_bindings={"SEED_ACCT": "row.acct"},
+        strict_parameterization=True,
+    )
+
+    cur_val = [""]
+    perceive_calls = 0
+
+    async def counting_perceive() -> CompactPageState:
+        nonlocal perceive_calls
+        perceive_calls += 1
+        return CompactPageState(
+            title="Form",
+            mode="dom",
+            elements=(ElementRecord(role="button", label="Submit"),),
+        )
+
+    async def fast_act(action: object, idx: int) -> ResultEnvelope:
+        if isinstance(action, TypeAction):
+            cur_val[0] = action.text
+        return ResultEnvelope(action_id=f"f-{idx}", verb="ok", success=True, latency_ms=0.2)
+
+    async def fast_probe() -> ObservationContext:
+        return ObservationContext(last_value=cur_val[0])
+
+    db_path = tmp_path / "p_mode.db"
+    audit2 = AuditStore(db_path)
+    gates2 = GateQueue(db_path)
+
+    def _approve2(ev: str, p: dict[str, object]) -> None:
+        if ev == "gate_wait":
+            gates2.submit_decision(
+                GateDecision(
+                    gate_id=str(p["gate_id"]),
+                    outcome="approve",
+                    decided_by="op",
+                    channel="cli",
+                )
+            )
+
+    lazy_exec = ReplayExecutor(
+        audit_store=audit2,
+        gate_queue=gates2,
+        kill_switch=KillSwitch(),
+        act=fast_act,
+        probe=fast_probe,
+        perceive=counting_perceive,
+        perceive_mode="lazy",
+        on_event=_approve2,
+        poll_interval_s=0.01,
+        poll_timeout_s=0.2,
+    )
+    rep_lazy = await lazy_exec.replay(
+        run_id="r-lazy", playbook=pb, params={"row": {"acct": "ACC-99"}}
+    )
+    assert perceive_calls == 1
+    assert len(rep_lazy.step_latencies_ms) == 2
+    assert rep_lazy.nfr2_ok is True
+
+    perceive_calls = 0
+    always_exec = ReplayExecutor(
+        audit_store=audit2,
+        gate_queue=gates2,
+        kill_switch=KillSwitch(),
+        act=fast_act,
+        probe=fast_probe,
+        perceive=counting_perceive,
+        perceive_mode="always",
+        on_event=_approve2,
+        poll_interval_s=0.01,
+        poll_timeout_s=0.2,
+    )
+    rep_always = await always_exec.replay(
+        run_id="r-always", playbook=pb, params={"row": {"acct": "ACC-99"}}
+    )
+    assert perceive_calls == 2
+    assert len(rep_always.step_latencies_ms) == 2

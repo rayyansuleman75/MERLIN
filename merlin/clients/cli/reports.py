@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from pathlib import Path
 
 from merlin.core.audit import AuditStore
+from merlin.core.playbook import PlaybookStore
 from merlin.pool import CallLedger, PoolConfig
 
 
@@ -84,4 +86,33 @@ def format_run_report(audit: AuditStore, *, run_id: str | None = None) -> str:
     for step in record.steps:
         gate_note = f" gate={step.gate_id}" if step.gate_id else ""
         lines.append(f"  - step[{step.step_index}] irrev={step.irreversible}{gate_note}")
+    return "\n".join(lines)
+
+
+def format_playbook_stats(
+    store: PlaybookStore,
+    name_or_path: str | Path | None = None,
+) -> str:
+    """Format per-playbook runs/heals/fails statistics (FR-PB-08, RPLY-03)."""
+    if name_or_path is not None:
+        playbooks = [store.load(name_or_path)]
+    else:
+        paths = store.list_playbooks()
+        if not paths:
+            return f"No playbooks stored in {store.root_dir}."
+        playbooks = [store.load(p) for p in paths]
+
+    lines = [
+        f"MERLIN Playbook Stats ({len(playbooks)} playbook(s))",
+        "-" * 78,
+        f"{'Name':<26} {'Schema/DSL':<11} {'Runs':>6} {'Heals':>6} {'Fails':>6}  Params",
+        "-" * 78,
+    ]
+    for pb in playbooks:
+        st = pb.provenance.stats
+        ver = f"v{pb.schema_version}/dsl{pb.dsl_version}"
+        params = ", ".join(pb.params) if pb.params else "-"
+        lines.append(
+            f"{pb.name:<26} {ver:<11} {st.runs:>6} {st.heals:>6} {st.fails:>6}  {params}"
+        )
     return "\n".join(lines)

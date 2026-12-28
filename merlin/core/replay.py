@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import statistics
 import time
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict
 
@@ -14,7 +15,14 @@ from merlin.core.gates import EvidencePack, GateQueue, GateRequest
 from merlin.core.kill_switch import KillSwitch
 from merlin.core.loop import ActFn, EventHook, PerceiveFn, ProbeFn, RunStatus
 from merlin.core.playbook import PlaybookV1
-from merlin.core.verify import VerificationResult, poll_postcondition
+from merlin.core.verify import (
+    DEFAULT_POLL_INTERVAL_S,
+    DEFAULT_POLL_TIMEOUT_S,
+    VerificationResult,
+    poll_postcondition,
+)
+
+ReplayPerceiveMode = Literal["lazy", "always", "never"]
 
 
 class ReplayReport(BaseModel):
@@ -29,7 +37,14 @@ class ReplayReport(BaseModel):
     steps_completed: int
     llm_calls: int = 0
     duration_ms: float
+    step_latencies_ms: tuple[float, ...] = ()
+    p50_step_ms: float = 0.0
     summary: str
+
+    @property
+    def nfr2_ok(self) -> bool:
+        """Doc 1 NFR-2: deterministic replay p50 step latency <= 150 ms."""
+        return self.p50_step_ms <= 150.0
 
 
 class ReplayExecutor:
@@ -44,9 +59,10 @@ class ReplayExecutor:
         act: ActFn,
         probe: ProbeFn,
         perceive: PerceiveFn | None = None,
+        perceive_mode: ReplayPerceiveMode = "lazy",
         on_event: EventHook | None = None,
-        poll_interval_s: float = 0.25,
-        poll_timeout_s: float = 10.0,
+        poll_interval_s: float = DEFAULT_POLL_INTERVAL_S,
+        poll_timeout_s: float = DEFAULT_POLL_TIMEOUT_S,
     ) -> None:
         self._audit = audit_store
         self._gates = gate_queue
@@ -54,6 +70,7 @@ class ReplayExecutor:
         self._act = act
         self._probe = probe
         self._perceive = perceive
+        self._perceive_mode = perceive_mode
         self._on_event = on_event
         self._poll_interval_s = poll_interval_s
         self._poll_timeout_s = poll_timeout_s
@@ -73,6 +90,10 @@ class ReplayExecutor:
         t0 = time.perf_counter()
         ctx = params or {}
         completed = 0
+        step_latencies: list[float] = []
+
+        def _p50_ms() -> float:
+            return round(statistics.median(step_latencies), 2) if step_latencies else 0.0
 
         self._audit.start_run(
             run_id=run_id,
@@ -91,6 +112,8 @@ class ReplayExecutor:
                     steps_completed=completed,
                     llm_calls=0,
                     duration_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+                    step_latencies_ms=tuple(step_latencies),
+                    p50_step_ms=_p50_ms(),
                     summary=f"Replay halted: {reason}",
                 )
                 self._audit.finish_run(
@@ -99,9 +122,17 @@ class ReplayExecutor:
                 self._emit("run_halted", {"run_id": run_id, "reason": reason})
                 return report
 
+            step_t0 = time.perf_counter()
+            is_gated = step.irreversible or step.gate_kind is not None
+            should_perceive = (
+                self._perceive is not None
+                and (
+                    self._perceive_mode == "always"
+                    or (self._perceive_mode == "lazy" and is_gated)
+                )
+            )
             current_compact = f"[REPLAY] playbook={playbook.name} step={step.id}"
-            if self._perceive is not None:
-                # Note: Phase 3 RPLY-04 will benchmark this against NFR-2 (p50 <= 150 ms).
+            if should_perceive and self._perceive is not None:
                 try:
                     raw_state = await self._perceive()
                     rendered = render_compact_state(raw_state)
@@ -117,7 +148,7 @@ class ReplayExecutor:
             bound_action = interpolate_action(step.action, ctx)
             gate_id: str | None = None
 
-            if step.irreversible or step.gate_kind is not None:
+            if is_gated:
                 kind = step.gate_kind or "G1"
                 gate_id = f"{run_id}-pb{step.id}-{kind}"
                 self._gates.open_gate(
@@ -145,6 +176,8 @@ class ReplayExecutor:
                         steps_completed=completed,
                         llm_calls=0,
                         duration_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+                        step_latencies_ms=tuple(step_latencies),
+                        p50_step_ms=_p50_ms(),
                         summary=f"Operator aborted preserved gate {gate_id}.",
                     )
                     self._audit.finish_run(
@@ -187,6 +220,7 @@ class ReplayExecutor:
                 irreversible=step.irreversible,
                 gate_id=gate_id,
             )
+            step_latencies.append(round((time.perf_counter() - step_t0) * 1000.0, 2))
 
             if not verify_res.passed:
                 report = ReplayReport(
@@ -197,6 +231,8 @@ class ReplayExecutor:
                     steps_completed=completed,
                     llm_calls=0,
                     duration_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+                    step_latencies_ms=tuple(step_latencies),
+                    p50_step_ms=_p50_ms(),
                     summary=f"Replay step {step.id} failed verification: {verify_res.reason}",
                 )
                 self._audit.finish_run(
@@ -216,6 +252,8 @@ class ReplayExecutor:
             steps_completed=completed,
             llm_calls=0,
             duration_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+            step_latencies_ms=tuple(step_latencies),
+            p50_step_ms=_p50_ms(),
             summary=f"Replayed {completed}/{len(playbook.steps)} steps with 0 LLM calls.",
         )
         self._audit.finish_run(
