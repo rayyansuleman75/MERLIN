@@ -1411,6 +1411,7 @@ async def execute_live_dag(
             ask_action: AskUserAction,
             *,
             cur_node: DagNode,
+            task_text: str,
             ask_step_idx: int,
             target_adapter_n: int | None,
             target_elem: ElementRecord | None,
@@ -1519,8 +1520,8 @@ async def execute_live_dag(
                     draft_err = "no ModelRouter configured"
                 else:
                     ctx_text = (
-                        f"Original task:\n{current_dag.task}\n\n"
-                        f"Current page state (already filled values, secrets masked):\n"
+                        f"Original task:\n{task_text}\n\n"
+                        "Current page state (already filled values, secrets masked):\n"
                         f"{cur_compact}"
                     )
                     sys_inst = (
@@ -1723,6 +1724,7 @@ async def execute_live_dag(
             term_status, term_err, ask_res, _ask_act, open_ans = await _run_ask_and_act(
                 action_obj,
                 cur_node=node,
+                task_text=current_dag.task,
                 ask_step_idx=step_idx,
                 target_adapter_n=decided_target_adapter_n,
                 target_elem=decided_target_elem,
@@ -1806,6 +1808,7 @@ async def execute_live_dag(
                     term_status, term_err, _fill_res, fill_act, _open = await _run_ask_and_act(
                         AskUserAction(question=q_text, options=q_opts),
                         cur_node=node,
+                        task_text=current_dag.task,
                         ask_step_idx=ask_si,
                         target_adapter_n=a_n,
                         target_elem=elem,
