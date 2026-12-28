@@ -57,8 +57,16 @@ Rules:
 8. When the user prompt specifies using `$search_results.0.url` (or any `$var.0.url` reference),
    you MUST set `args.url` to exactly that variable string reference. Never substitute it.
 9. Include all required parameters for every tool call and never add undocumented parameters.
-10. When searching for a website that later steps will browse via menus/links, query the
-    site/brand homepage rather than deep section or page-numbered queries.
+10. When searching for a website/catalog, query the site or brand homepage rather than deep
+    section or page-numbered queries. When a task asks to filter or sort a live web catalog
+    before saving results, include `browser.click` / `browser.select` steps on the live page
+    BEFORE `browser.extract` — do NOT skip straight to `browser.extract` and sort only page 1
+    in `llm.summarize`.
+11. When planning interactive form tasks where specific field values (emails, phone numbers,
+    passwords, names, or choices) are NOT provided by the user, NEVER invent fake personal
+    data or dummy credentials in `args`. Pass an empty string (`""`) for the omitted `text`
+    or `option` parameter and clearly describe the target field in `description`; runtime
+    will prompt the operator via `ask_user` (G3) during execution.
 
 TOOL REGISTRY:
 {registry_json}
@@ -262,15 +270,22 @@ async def replan_failed_branch(
     preserved_nodes = tuple(n for n in original_plan.nodes if n.id not in affected)
     preserved_ids = {n.id for n in preserved_nodes}
 
+    preserved_outputs = [
+        f"{n.id} ({n.tool}) -> ${n.output}" if n.output else f"{n.id} ({n.tool}) -> (no output)"
+        for n in preserved_nodes
+    ]
     replan_prompt = (
         f"Original task: {original_plan.task}\n"
         f"Completed nodes (DO NOT modify): {sorted(completed_node_ids)}\n"
         f"Preserved untouched nodes (DO NOT modify): {sorted(preserved_ids)}\n"
+        "Available outputs from preserved nodes (reference by $output, NEVER by node ID): "
+        f"{preserved_outputs}\n"
         f"Failed node: {failed_node_id}\n"
         f"Failure reason: {failure_reason}\n"
         f"Nodes to replace (failed branch ONLY): {sorted(affected)}\n"
         "Return a JSON DAG containing ONLY replacement nodes for the failed branch "
-        "(keeping valid 'after' references to preserved/completed node IDs)."
+        "(keeping valid 'after' references to preserved/completed node IDs and referencing "
+        "data strictly via $output_name)."
     )
     req = ChatRequest(
         messages=(

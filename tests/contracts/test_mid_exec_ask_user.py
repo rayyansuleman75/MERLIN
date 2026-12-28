@@ -1,0 +1,553 @@
+"""Unit & contract tests for HITL-ASK-01 mid-execution ask_user via G3 gates."""
+
+from __future__ import annotations
+
+import asyncio
+import inspect
+import io
+import json
+import sqlite3
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from merlin.clients.cli.gates_prompt import prompt_gate_decision_sync
+from merlin.core.audit import AuditStore
+from merlin.core.compact import CompactPageState, ElementRecord
+from merlin.core.distiller import TrajectoryStore
+from merlin.core.dsl import (
+    AskUserAction,
+    ClickAction,
+    ResultEnvelope,
+    SelectAction,
+    TypeAction,
+)
+from merlin.core.gates import GateDecision, GateQueue, build_g3_request
+from merlin.core.kill_switch import KillSwitch
+from merlin.core.loop import CheckpointStore, KernelLoop, PlanStep, RunPlan
+from merlin.core.planning.planner import clarify_if_ambiguous
+from merlin.core.planning.registry import load_tool_registry
+from merlin.core.planning.validator import DagNode, DagPlan
+from merlin.core.verify import ObservationContext
+from merlin.pool import (
+    CallLedger,
+    DeterministicMockProvider,
+    MockStep,
+    ModelRouter,
+    PoolConfig,
+    ProviderConfig,
+)
+from merlin.runtime import MultiBodyRuntime, execute_live_dag
+
+
+def _db_contains_text(db_path: Path, needle: str) -> bool:
+    conn = sqlite3.connect(db_path)
+    try:
+        tables = [
+            str(r[0])
+            for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+            ).fetchall()
+        ]
+        for table in tables:
+            for row in conn.execute(f'SELECT * FROM "{table}"').fetchall():
+                if any(needle in str(col) for col in row if col is not None):
+                    return True
+        return False
+    finally:
+        conn.close()
+
+
+def _make_mock_router(tmp_path: Path, contents: list[str]) -> ModelRouter:
+    cfg = PoolConfig(
+        role_to_tier={
+            "decide": "small",
+            "extract": "small",
+            "compact": "small",
+            "plan": "large",
+            "replan": "large",
+            "vision": "vision",
+        },
+        providers=(
+            ProviderConfig(
+                id="mock-small",
+                adapter="mock",
+                api_key_env="MOCK_KEY",
+                model="mock-decide",
+                tier="small",
+                roles=("decide",),
+                priority=1,
+            ),
+        ),
+    )
+    mock = DeterministicMockProvider(
+        [MockStep(content=c) for c in contents],
+        provider_id="mock-small",
+        model="mock-decide",
+    )
+    return ModelRouter(cfg, CallLedger(tmp_path / "ledger.db"), adapters={"mock-small": mock})
+
+
+def test_gates_prompt_g3_freetext_options_clarify_and_inv4() -> None:
+    """Free-text empty-options G3 prompts, option index mapping, EOFError/empty INV-4."""
+    free_req = build_g3_request(
+        gate_id="g3-free",
+        run_id="r1",
+        step_index=0,
+        intended_action='{"verb":"ask_user","question":"Telephone?"}',
+        question="What value should be entered for Telephone?",
+    )
+    out = io.StringIO()
+    answers = iter(["", "0300-1234567"])
+    dec = prompt_gate_decision_sync(free_req, stream=out, input_fn=lambda _p: next(answers))
+    assert dec is not None
+    assert dec.outcome == "approve"
+    assert dec.note == "0300-1234567"
+    assert "[G3 CLARIFICATION REQUIRED]" in out.getvalue()
+
+    opt_req = build_g3_request(
+        gate_id="g3-opt",
+        run_id="r1",
+        step_index=1,
+        intended_action='{"verb":"ask_user","question":"Country?"}',
+        question="Select country",
+        options=("Pakistan", "United Kingdom"),
+    )
+    dec_opt = prompt_gate_decision_sync(
+        opt_req, stream=io.StringIO(), input_fn=lambda _p: "1"
+    )
+    assert dec_opt is not None
+    assert dec_opt.note == "Pakistan"
+
+    # Pre-exec clarify_if_ambiguous uses {"label": "Q1", "question": "..."} — never map "1"->"Q1".
+    q_req = build_g3_request(
+        gate_id="g3-q",
+        run_id="r1",
+        step_index=0,
+        intended_action="ask_user('which?')",
+        candidates=[{"label": "Q1", "question": "Which ranking?"}],
+    )
+    dec_q = prompt_gate_decision_sync(q_req, stream=io.StringIO(), input_fn=lambda _p: "1")
+    assert dec_q is not None
+    assert dec_q.note == "1"
+
+    def _eof(_p: str) -> str:
+        raise EOFError
+
+    assert prompt_gate_decision_sync(free_req, stream=io.StringIO(), input_fn=_eof) is None
+
+
+async def test_kernel_loop_executes_ask_user_natively_and_masks_secrets(
+    tmp_path: Path,
+) -> None:
+    """KernelLoop.execute_step(AskUserAction) uses G3, obeys INV-4, and leaks 0 secret bytes."""
+    assert "timeout" not in inspect.signature(GateQueue.wait_for_decision).parameters
+
+    db_path = tmp_path / "ask_loop.db"
+    audit = AuditStore(db_path)
+    gates = GateQueue(
+        db_path,
+        on_decision=lambda req, dec: audit.record_gate_decision(
+            gate_id=req.gate_id,
+            run_id=req.run_id,
+            step_index=req.step_index,
+            kind=req.kind,
+            outcome=dec.outcome,
+            decided_by=dec.decided_by,
+            channel=dec.channel,
+            decided_ts_utc=dec.decided_ts_utc,
+            evidence_json=req.evidence.model_dump_json(),
+            note=dec.note,
+        ),
+    )
+    ckpts = CheckpointStore(db_path)
+    traj = TrajectoryStore(db_path)
+    kill = KillSwitch()
+    secret = "UltraS3cr3t!Pass"
+
+    async def _perceive() -> CompactPageState:
+        return CompactPageState(
+            title="Login",
+            mode="dom",
+            elements=(ElementRecord(role="input", label="Password", is_password=True),),
+        )
+
+    async def _decide(_s: PlanStep, _r: Any) -> AskUserAction:
+        return AskUserAction(question="Enter password")
+
+    async def _act(_a: Any, _i: int) -> ResultEnvelope:
+        raise AssertionError("AskUserAction must not invoke act()")
+
+    async def _probe() -> ObservationContext:
+        return ObservationContext()
+
+    loop = KernelLoop(
+        audit_store=audit,
+        gate_queue=gates,
+        checkpoint_store=ckpts,
+        kill_switch=kill,
+        perceive=_perceive,
+        decide=_decide,
+        act=_act,
+        probe=_probe,
+        on_trajectory=traj.record,
+        require_postcondition=True,
+    )
+    audit.start_run(run_id="r-ask", task_text="ask password", plan_json="{}")
+    loop.machine.transition("PLANNING")
+    loop.machine.transition("VALIDATING")
+    loop.machine.transition("EXECUTING")
+
+    async def _answer() -> None:
+        while not gates.list_pending():
+            await asyncio.sleep(0.01)
+        req = gates.list_pending()[0].request
+        assert req.kind == "G3"
+        assert req.evidence.sensitive is True
+        gates.submit_decision(
+            GateDecision(
+                gate_id=req.gate_id,
+                outcome="approve",
+                decided_by="op",
+                channel="cli",
+                note=secret,
+            )
+        )
+
+    t = asyncio.create_task(_answer())
+    outcome = await loop.execute_step(
+        run_id="r-ask",
+        step_index=0,
+        description="Ask password",
+        compact_state="[PAGE]",
+        action=AskUserAction(question="Enter password"),
+        intended_action_json=AskUserAction(question="Enter password").model_dump_json(),
+        act_fn=lambda _a: _act(_a, 0),
+        gate_sensitive=True,
+    )
+    await t
+    assert outcome.status == "VERIFIED"
+    assert outcome.gate_id is not None
+    assert outcome.result is not None
+    assert outcome.result.output["answer"] == "***"
+    assert gates.pop_ephemeral_secret(outcome.gate_id) == secret
+    assert gates.pop_ephemeral_secret(outcome.gate_id) is None
+    assert _db_contains_text(db_path, secret) is False
+
+    # Abort path leaves execution ABORTED cleanly
+    plan = RunPlan(
+        plan_id="p-abort",
+        task_text="ask and abort",
+        steps=(PlanStep(step_index=0, description="ask", action=AskUserAction(question="Who?")),),
+    )
+    loop.machine.transition("REPORTING")
+    loop.machine.transition("IDLE")
+
+    async def _abort() -> None:
+        while not gates.list_pending():
+            await asyncio.sleep(0.01)
+        req = gates.list_pending()[0].request
+        gates.submit_decision(
+            GateDecision(
+                gate_id=req.gate_id,
+                outcome="abort",
+                decided_by="op",
+                channel="cli",
+            )
+        )
+
+    t_abort = asyncio.create_task(_abort())
+    rep = await loop.execute_plan(run_id="r-abort", plan=plan)
+    await t_abort
+    assert rep.status == "ABORTED"
+
+
+async def test_execute_live_dag_presubmit_guard_shifts_ids_and_masks_password(
+    tmp_path: Path,
+) -> None:
+    """Pre-submit guard prompts missing required fields, masks pw, handles shifted DOM IDs."""
+    db_path = tmp_path / "live_guard.db"
+    audit = AuditStore(db_path)
+    gates = GateQueue(
+        db_path,
+        on_decision=lambda req, dec: audit.record_gate_decision(
+            gate_id=req.gate_id,
+            run_id=req.run_id,
+            step_index=req.step_index,
+            kind=req.kind,
+            outcome=dec.outcome,
+            decided_by=dec.decided_by,
+            channel=dec.channel,
+            decided_ts_utc=dec.decided_ts_utc,
+            evidence_json=req.evidence.model_dump_json(),
+            note=dec.note,
+        ),
+    )
+    ckpts = CheckpointStore(db_path)
+    traj = TrajectoryStore(db_path)
+    kill = KillSwitch()
+    reg = load_tool_registry()
+    secret = "MyFormPw!99"
+    fields: dict[str, str] = {"phone": "", "pw": "", "country": ""}
+    submit_clicks = 0
+    shifted = False
+
+    # Note: runtime.decide stays unmodified so decide_with_target() runs via mock router.
+    router = _make_mock_router(tmp_path, [json.dumps({"verb": "click", "n": 4})])
+    runtime = MultiBodyRuntime(router=router)
+
+    async def _fake_perceive() -> CompactPageState:
+        elems = [
+            ElementRecord(
+                role="input",
+                label="Telephone",
+                value=fields["phone"],
+                required=True,
+                selector_hint='[data-merlin-id="1"]',
+            ),
+            ElementRecord(
+                role="input",
+                label="Password",
+                value=fields["pw"],
+                required=True,
+                is_password=True,
+                selector_hint='[data-merlin-id="2"]',
+            ),
+            ElementRecord(
+                role="select",
+                label="Country",
+                value=fields["country"],
+                options=("PK", "UK"),
+                required=True,
+                selector_hint='[data-merlin-id="3"]',
+            ),
+        ]
+        # After first fill, insert an extra decorative link shifting Submit ID from 4 -> 5.
+        if shifted:
+            elems.append(
+                ElementRecord(
+                    role="link",
+                    label="Help",
+                    value="#help",
+                    selector_hint='[data-merlin-id="4"]',
+                )
+            )
+            submit_id = 5
+        else:
+            submit_id = 4
+        elems.append(
+            ElementRecord(
+                role="button",
+                label="Register",
+                attributes={"type": "submit"},
+                automation_id="btn-register",
+                selector_hint=f'[data-merlin-id="{submit_id}"]',
+            )
+        )
+        return CompactPageState(
+            title="Register",
+            url="https://example.test/register",
+            mode="dom",
+            elements=tuple(elems),
+        )
+
+    async def _fake_act(action: Any, step_index: int) -> ResultEnvelope:
+        nonlocal submit_clicks, shifted
+        if isinstance(action, TypeAction):
+            if action.n == 1:
+                fields["phone"] = action.text
+                shifted = True
+                return ResultEnvelope(
+                    action_id=f"a-{step_index}",
+                    verb="type",
+                    success=True,
+                    output={"read_back_matched": True, "read_back_value": action.text},
+                    latency_ms=1.0,
+                )
+            if action.n == 2:
+                fields["pw"] = action.text
+                return ResultEnvelope(
+                    action_id=f"a-{step_index}",
+                    verb="type",
+                    success=True,
+                    output={"read_back_matched": True, "read_back_value": "***"},
+                    latency_ms=1.0,
+                )
+        if isinstance(action, SelectAction) and action.n == 3:
+            fields["country"] = action.option
+            return ResultEnvelope(
+                action_id=f"a-{step_index}",
+                verb="select",
+                success=True,
+                output={"selection_verified": True, "values": [action.option]},
+                latency_ms=1.0,
+            )
+        if isinstance(action, ClickAction):
+            assert action.n == 5, f"Expected refreshed submit id 5, got {action.n}"
+            submit_clicks += 1
+            return ResultEnvelope(
+                action_id=f"a-{step_index}",
+                verb="click",
+                success=True,
+                output={"navigated": True, "url": "https://example.test/done"},
+                latency_ms=1.0,
+            )
+        raise AssertionError(f"Unexpected action: {action!r}")
+
+    runtime.perceive = _fake_perceive  # type: ignore[method-assign]
+    runtime.act = _fake_act  # type: ignore[method-assign]
+
+    dag = DagPlan(
+        task="submit registration",
+        nodes=(DagNode(id="s1", tool="browser.submit", args={"n": 1}, description="Submit"),),
+    )
+
+    replies = iter(["0300-1234567", secret, "PK"])
+
+    async def _operator() -> None:
+        while True:
+            pending = gates.list_pending()
+            for rec in pending:
+                if rec.request.kind == "G3":
+                    ans = next(replies)
+                    gates.submit_decision(
+                        GateDecision(
+                            gate_id=rec.request.gate_id,
+                            outcome="approve",
+                            decided_by="op",
+                            channel="cli",
+                            note=ans,
+                        )
+                    )
+                else:
+                    gates.submit_decision(
+                        GateDecision(
+                            gate_id=rec.request.gate_id,
+                            outcome="approve",
+                            decided_by="op",
+                            channel="cli",
+                        )
+                    )
+            if submit_clicks == 1 and not gates.list_pending():
+                break
+            await asyncio.sleep(0.01)
+
+    op_task = asyncio.create_task(_operator())
+    try:
+        rep = await execute_live_dag(
+            dag,
+            reg,
+            runtime,
+            audit_store=audit,
+            gate_queue=gates,
+            checkpoint_store=ckpts,
+            kill_switch=kill,
+            run_id="r-guard",
+            trajectory_store=traj,
+        )
+    finally:
+        op_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await op_task
+
+    assert rep.status == "COMPLETED"
+    assert fields["phone"] == "0300-1234567"
+    assert fields["pw"] == secret
+    assert fields["country"] == "PK"
+    assert submit_clicks == 1
+    assert rep.inv1_violations == 0
+    assert rep.inv6_valid is True
+    assert _db_contains_text(db_path, secret) is False
+    assert secret not in json.dumps(rep.outputs)
+
+
+async def test_execute_live_dag_presubmit_abort_blocks_submit(tmp_path: Path) -> None:
+    """Aborting a pre-submit G3 prompt prevents clicking submit (INV-1)."""
+    db_path = tmp_path / "abort_guard.db"
+    audit = AuditStore(db_path)
+    gates = GateQueue(db_path)
+    ckpts = CheckpointStore(db_path)
+    kill = KillSwitch()
+    reg = load_tool_registry()
+    submit_clicks = 0
+
+    router = _make_mock_router(tmp_path, [json.dumps({"verb": "click", "n": 2})])
+    runtime = MultiBodyRuntime(router=router)
+
+    async def _fake_perceive() -> CompactPageState:
+        return CompactPageState(
+            title="Form",
+            mode="dom",
+            elements=(
+                ElementRecord(role="input", label="Email", value="", required=True),
+                ElementRecord(
+                    role="button",
+                    label="Submit",
+                    attributes={"type": "submit"},
+                ),
+            ),
+        )
+
+    async def _fake_act(action: Any, step_index: int) -> ResultEnvelope:
+        nonlocal submit_clicks
+        del action, step_index
+        submit_clicks += 1
+        return ResultEnvelope(action_id="x", verb="click", success=True, latency_ms=1.0)
+
+    runtime.perceive = _fake_perceive  # type: ignore[method-assign]
+    runtime.act = _fake_act  # type: ignore[method-assign]
+
+    dag = DagPlan(
+        task="submit form",
+        nodes=(DagNode(id="s1", tool="browser.submit", args={"n": 1}),),
+    )
+
+    async def _abort_g3() -> None:
+        while not gates.list_pending():
+            await asyncio.sleep(0.01)
+        req = gates.list_pending()[0].request
+        assert req.kind == "G3"
+        gates.submit_decision(
+            GateDecision(gate_id=req.gate_id, outcome="abort", decided_by="op", channel="cli")
+        )
+
+    t = asyncio.create_task(_abort_g3())
+    rep = await execute_live_dag(
+        dag,
+        reg,
+        runtime,
+        audit_store=audit,
+        gate_queue=gates,
+        checkpoint_store=ckpts,
+        kill_switch=kill,
+        run_id="r-guard-abort",
+    )
+    await t
+    assert rep.status == "ABORTED"
+    assert submit_clicks == 0
+
+
+async def test_clarify_if_ambiguous_unaffected(tmp_path: Path) -> None:
+    """Smoke check: pre-execution clarify_if_ambiguous continues working cleanly."""
+    gates = GateQueue(tmp_path / "clar.db")
+
+    async def _reply() -> None:
+        while not gates.list_pending():
+            await asyncio.sleep(0.01)
+        req = gates.list_pending()[0].request
+        gates.submit_decision(
+            GateDecision(
+                gate_id=req.gate_id,
+                outcome="approve",
+                decided_by="op",
+                channel="cli",
+                note="last 7 days",
+            )
+        )
+
+    t = asyncio.create_task(_reply())
+    ok, ans = await clarify_if_ambiguous("Get the latest reports", gate_queue=gates, run_id="r-c")
+    await t
+    assert ok is True
+    assert ans == "last 7 days"

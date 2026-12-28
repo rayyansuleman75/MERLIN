@@ -61,6 +61,7 @@ class EvidencePack(BaseModel):
     candidates: tuple[dict[str, Any], ...] = ()
     manifest: dict[str, Any] | None = None
     reason: str = ""
+    sensitive: bool = False
 
 
 class GateRequest(BaseModel):
@@ -116,6 +117,7 @@ class GateQueue:
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
         self._on_decision = on_decision
         self._waiters: dict[str, asyncio.Event] = {}
+        self._ephemeral_secrets: dict[str, str] = {}
         with self._session() as conn:
             conn.execute("PRAGMA journal_mode=WAL;")
             conn.executescript(_GATE_SCHEMA_SQL)
@@ -206,16 +208,15 @@ class GateQueue:
             ).fetchall()
         return [self._row_to_record(r) for r in rows]
 
+    def pop_ephemeral_secret(self, gate_id: str) -> str | None:
+        """Retrieve and immediately discard an in-memory sensitive gate answer (SEC-1)."""
+        return self._ephemeral_secrets.pop(gate_id, None)
+
     def submit_decision(self, decision: GateDecision) -> GateRecord:
         """Record an explicit operator decision and release any awaiting coroutine."""
-        edited_json = (
-            json.dumps(decision.edited_action, sort_keys=True)
-            if decision.edited_action is not None
-            else None
-        )
         with self._session() as conn:
             existing = conn.execute(
-                "SELECT status FROM gate_queue WHERE gate_id = ?",
+                "SELECT status, evidence_json FROM gate_queue WHERE gate_id = ?",
                 (decision.gate_id,),
             ).fetchone()
             if existing is None:
@@ -223,6 +224,28 @@ class GateQueue:
             if str(existing[0]) != "GATE_WAIT":
                 raise GateAlreadyDecidedError(f"Gate already decided: {decision.gate_id!r}")
 
+            evidence = EvidencePack.model_validate_json(str(existing[1]))
+            stored_note = decision.note
+            stored_edited: dict[str, Any] | None = decision.edited_action
+            if evidence.sensitive and decision.outcome != "abort":
+                raw_secret: str | None = None
+                if (
+                    decision.outcome == "edit"
+                    and isinstance(decision.edited_action, dict)
+                    and isinstance(decision.edited_action.get("answer"), str)
+                    and decision.edited_action["answer"]
+                ):
+                    raw_secret = decision.edited_action["answer"]
+                    stored_edited = {**decision.edited_action, "answer": "***"}
+                elif decision.note:
+                    raw_secret = decision.note
+                    stored_note = "***"
+                if raw_secret is not None:
+                    self._ephemeral_secrets[decision.gate_id] = raw_secret
+
+            edited_json = (
+                json.dumps(stored_edited, sort_keys=True) if stored_edited is not None else None
+            )
             conn.execute(
                 """
                 UPDATE gate_queue
@@ -241,7 +264,7 @@ class GateQueue:
                     decision.channel,
                     decision.decided_ts_utc,
                     edited_json,
-                    decision.note,
+                    stored_note,
                     decision.gate_id,
                 ),
             )
@@ -414,21 +437,36 @@ def build_g3_request(
     run_id: str,
     step_index: int,
     intended_action: str,
-    candidates: Sequence[dict[str, Any]],
+    candidates: Sequence[dict[str, Any]] = (),
+    question: str | None = None,
+    options: Sequence[str] = (),
+    compact_state: str = "",
+    screenshot_path: str | None = None,
+    sensitive: bool = False,
     reason: str = "Multiple candidate targets require disambiguation (G3)",
 ) -> GateRequest:
-    """Build a G3 ambiguity-disambiguation gate request (FR-GATE-03)."""
-    if not candidates:
-        raise ValueError("G3 gate request requires at least one candidate")
+    """Build a G3 ambiguity-disambiguation or ask_user inquiry gate request (FR-GATE-03)."""
+    clean_question = question.strip() if question is not None else ""
+    if not candidates and not clean_question:
+        raise ValueError("G3 gate request requires at least one candidate or a question")
+    resolved_candidates = (
+        tuple(dict(c) for c in candidates)
+        if candidates
+        else tuple({"label": opt} for opt in options)
+    )
     return GateRequest(
         gate_id=gate_id,
         run_id=run_id,
         step_index=step_index,
         kind="G3",
         evidence=EvidencePack(
+            compact_state=compact_state,
             intended_action=intended_action,
-            candidates=tuple(dict(c) for c in candidates),
+            diff_summary=clean_question,
+            screenshot_path=screenshot_path,
+            candidates=resolved_candidates,
             reason=reason,
+            sensitive=sensitive,
         ),
     )
 

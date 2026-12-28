@@ -96,6 +96,38 @@ providers:
     supports_vision: true
     limits: {}
 
+  - id: gemini-small
+    adapter: gemini
+    base_url: https://generativelanguage.googleapis.com/v1beta
+    api_key_env: GEMINI_API_KEY
+    model: gemini-3.1-flash-lite
+    tier: small
+    roles: [decide, extract, compact]
+    priority: 3
+    enabled: true
+    supports_json_mode: true
+    supports_vision: true
+    # Separate model ID from gemini-flash; verify free quota in AI Studio (NFR-5).
+    limits: {}
+
+  - id: openrouter-gemma
+    adapter: openai_compat
+    base_url: https://openrouter.ai/api/v1
+    api_key_env: OPENROUTER_API_KEY
+    model: google/gemma-4-26b-a4b-it:free
+    tier: small
+    roles: [decide, extract, compact]
+    priority: 4
+    enabled: true
+    supports_json_mode: true
+    supports_vision: false
+    timeout_s: 20.0
+    http_retries: 0
+    # Note: OpenRouter free RPD (50/day) is shared across all :free models on the account.
+    limits:
+      rpm: 20
+      rpd: 50
+
   - id: openrouter-free
     adapter: openai_compat
     base_url: https://openrouter.ai/api/v1
