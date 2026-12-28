@@ -140,15 +140,26 @@ class PlaybookStore:
         except ValidationError as exc:
             raise PlaybookError(f"Invalid PlaybookV1 schema in {target}: {exc}") from exc
 
-    def update_stats(self, name: str, *, ran: bool = True, failed: bool = False) -> PlaybookV1:
-        pb = self.load(name)
+    def update_stats(
+        self,
+        name_or_path: str | Path,
+        *,
+        ran: bool = True,
+        heals: int = 0,
+        failed: bool = False,
+    ) -> PlaybookV1:
+        if heals < 0:
+            raise ValueError("heals must be >= 0")
+        candidate = Path(name_or_path)
+        target = candidate if candidate.is_file() else self.path_for(str(name_or_path))
+        pb = self.load(target)
         old = pb.provenance.stats
         new_stats = PlaybookStats(
             runs=old.runs + (1 if ran else 0),
-            heals=old.heals,
+            heals=old.heals + heals,
             fails=old.fails + (1 if failed else 0),
         )
         new_prov = pb.provenance.model_copy(update={"stats": new_stats})
         updated = pb.model_copy(update={"provenance": new_prov})
-        self.save(updated)
+        target.write_text(updated.model_dump_json(by_alias=True, indent=2), encoding="utf-8")
         return updated

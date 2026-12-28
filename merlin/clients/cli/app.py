@@ -23,10 +23,15 @@ from merlin.clients.cli.params import (
     parse_param_pairs,
 )
 from merlin.clients.cli.renderer import CliProgressRenderer
-from merlin.clients.cli.reports import format_pool_stats, format_run_report
+from merlin.clients.cli.reports import (
+    format_playbook_stats,
+    format_pool_stats,
+    format_run_report,
+)
 from merlin.core import PlaybookStore, PlaybookV1, TrajectoryStore, distill_trajectory
 from merlin.core.audit import AuditStore
 from merlin.core.dsl import TypeAction, parse_action
+from merlin.core.dsl.interpolate import InterpolationError
 from merlin.core.gates import GateQueue
 from merlin.core.kill_switch import KillSwitch
 from merlin.core.loop import CheckpointStore, KernelLoop, RunPlan, RunReport
@@ -514,6 +519,22 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Serialized RunPlan JSON matching the original run.",
     )
     resume_cmd.add_argument("--db", type=Path, default=DEFAULT_DB_PATH, help="SQLite DB path.")
+
+    pb_stats_cmd = sub.add_parser(
+        "playbook-stats",
+        help="Display per-playbook replay statistics (runs, heals, fails) (FR-PB-08, RPLY-03).",
+    )
+    pb_stats_cmd.add_argument(
+        "--playbook",
+        default=None,
+        help="Optional playbook name or JSON path (lists all stored playbooks if omitted).",
+    )
+    pb_stats_cmd.add_argument(
+        "--dir",
+        type=Path,
+        default=Path("playbooks"),
+        help="Directory containing stored PlaybookV1 JSON files (default: playbooks).",
+    )
     return parser
 
 
@@ -529,6 +550,8 @@ async def submit_replay(
     params: dict[str, Any] | None = None,
     run_id: str | None = None,
     row_index: int | None = None,
+    playbook_store: PlaybookStore | None = None,
+    playbook_ref: str | Path | None = None,
 ) -> ReplayReport:
     """Execute a PlaybookV1 deterministically with 0 LLM calls and live progress output."""
     audit = AuditStore(db_path)
@@ -584,9 +607,21 @@ async def submit_replay(
         if runtime is not None:
             await runtime.close()
 
+    updated_pb = (
+        playbook_store.update_stats(
+            playbook_ref if playbook_ref is not None else playbook.name,
+            ran=True,
+            failed=(report.status != "COMPLETED"),
+        )
+        if playbook_store is not None
+        else None
+    )
+    st = updated_pb.provenance.stats if updated_pb is not None else playbook.provenance.stats
     renderer._write(
         f"REPLAY [{report.status}] playbook={report.playbook_name} | "
         f"steps={report.steps_completed}/{report.steps_total} | llm_calls={report.llm_calls} | "
+        f"p50={report.p50_step_ms:.1f} ms | "
+        f"stats=runs:{st.runs}/heals:{st.heals}/fails:{st.fails} | "
         f"duration={report.duration_ms:.1f} ms | {report.summary}"
     )
     return report
@@ -608,6 +643,20 @@ def main(
     renderer = CliProgressRenderer(stream=stream)
 
     out_stream = stream if stream is not None else sys.stdout
+
+    if args.command == "playbook-stats":
+        pb_dir = Path(args.playbook).parent if (
+            args.playbook is not None and Path(args.playbook).is_file()
+        ) else args.dir
+        try:
+            text = format_playbook_stats(PlaybookStore(pb_dir), name_or_path=args.playbook)
+        except PlaybookError as exc:
+            out_stream.write(f"ERROR: {exc}\n")
+            out_stream.flush()
+            return 1
+        out_stream.write(text + "\n")
+        out_stream.flush()
+        return 0
 
     if args.command == "pool-stats":
         if not args.db.exists():
@@ -765,7 +814,10 @@ def main(
             replay_rows: list[dict[str, Any]] | None = (
                 load_rows_file(args.rows_file) if args.rows_file is not None else None
             )
-            pb_store = PlaybookStore()
+            pb_candidate = Path(args.playbook)
+            pb_store = PlaybookStore(
+                pb_candidate.parent if pb_candidate.is_file() else Path("playbooks")
+            )
             playbook = pb_store.load(args.playbook)
         except (CliInputError, PlaybookError) as exc:
             renderer._write(f"INPUT ERROR: {exc}")
@@ -778,19 +830,26 @@ def main(
         replay_ok = True
         for replay_idx, ctx in enumerate(replay_contexts, start=1):
             replay_tag = replay_idx if replay_rows is not None else None
-            rep = asyncio.run(
-                submit_replay(
-                    playbook,
-                    db_path=args.db,
-                    renderer=renderer,
-                    replay_factory=replay_factory,
-                    headed=bool(args.headed),
-                    input_fn=input_fn,
-                    stream=out_stream,
-                    params=ctx,
-                    row_index=replay_tag,
+            try:
+                rep = asyncio.run(
+                    submit_replay(
+                        playbook,
+                        db_path=args.db,
+                        renderer=renderer,
+                        replay_factory=replay_factory,
+                        headed=bool(args.headed),
+                        input_fn=input_fn,
+                        stream=out_stream,
+                        params=ctx,
+                        row_index=replay_tag,
+                        playbook_store=pb_store,
+                        playbook_ref=args.playbook,
+                    )
                 )
-            )
+            except InterpolationError as exc:
+                pb_store.update_stats(args.playbook, ran=True, failed=True)
+                renderer._write(f"INPUT ERROR: {exc}")
+                return 1
             if rep.status != "COMPLETED":
                 replay_ok = False
         return 0 if replay_ok else 1
