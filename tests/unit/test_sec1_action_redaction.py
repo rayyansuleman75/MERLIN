@@ -163,8 +163,11 @@ async def test_sec1_uia_read_masks_password_control() -> None:
         def window_text(self) -> str:
             return "top-secret-pw"
 
-    mgr = UiaDesktopManager()
-    mgr.get_element = lambda _n: _FakeWrapper()  # type: ignore[method-assign]
-    actuator = UiaActuator(mgr)
+    class _FakeManager(UiaDesktopManager):
+        def get_element(self, element_id: int) -> Any:
+            _ = element_id
+            return _FakeWrapper()
+
+    actuator = UiaActuator(_FakeManager())
     res = await actuator.read(ReadAction(n=1))
     assert res == {"read_n": 1, "value": "***", "is_password": True}
