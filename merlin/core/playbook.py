@@ -119,6 +119,12 @@ class PlaybookStore:
             raise PlaybookError(f"Invalid playbook name: {name!r}")
         return self._root / f"{safe}.json"
 
+    def list_playbooks(self) -> tuple[Path, ...]:
+        """List stored PlaybookV1 JSON files sorted deterministically (DIST-04)."""
+        if not self._root.is_dir():
+            return ()
+        return tuple(sorted(p for p in self._root.glob("*.json") if p.is_file()))
+
     def save(self, playbook: PlaybookV1) -> Path:
         target = self.path_for(playbook.name)
         target.write_text(playbook.model_dump_json(by_alias=True, indent=2), encoding="utf-8")
