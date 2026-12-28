@@ -234,6 +234,8 @@ class UiaActuator:
     async def read(self, action: ReadAction) -> dict[str, Any]:
         """Read value or text from element."""
         wrapper = self.manager.get_element(action.n)
+        if self._is_password_control(wrapper):
+            return {"read_n": action.n, "value": "***", "is_password": True}
         val = self._read_wrapper_value(wrapper)
         return {"read_n": action.n, "value": "" if val is None else val}
 

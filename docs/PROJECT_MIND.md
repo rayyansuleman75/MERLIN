@@ -29,15 +29,31 @@
 - [x] **P2-10 (`S3` | `NFR-7`, `AC-11`, Doc 5 `§7.2` & `§9.1`)** — `DECISIONS.md` & `PROJECT_MIND.md` synced (`164 passed`, `ruff` clean, `mypy` clean, `0` `TODO`s in `merlin/core/`; note `pytest-cov` not installed in `.venv` so Doc 5 §7.2 coverage % unmeasured locally; keep `FYP_Project.zip` untracked).
 
 ### 2. Dedicated PR After PR #29, BEFORE Starting Phase 3 (`GM-3`)
-- [ ] **ARCH-01a (`S2` | `FS-4`, Doc 1 §6.1, `FR-VER-03`, `FR-PLN-06`, `M2.1`, Doc 2 Rule 2)** — `execute_live_dag()` bypasses `KernelLoop`, failing immediately (`runtime.py`) without walking `retry <=2 -> escalate -> branch-only replan` or `DIST-01` trajectory recording (`run_trajectories` empty on `live5_bata.db`). **Fix:** Minimal single-loop unification/wiring PR (no ground-up rewrite — Doc 2 anti-pattern #1) before building `HEAL-01..06`.
+- [x] **ARCH-01a (`S2` | `FS-4`, Doc 1 §6.1, `FR-VER-03`, `FR-PLN-06`, `M2.1`, Doc 2 Rule 2)** — *Implemented & verified on `feat/arch01a-single-loop` (pending commit/merge; `ADR-040`).* Extracted canonical `KernelLoop.execute_step()` (`merlin/core/loop.py`) owning kill-switch, `GATE_WAIT`, `validate_gate_edit` + `gate_edited`, `run_failure_ladder()` (`FR-VER-03`: retry `<=2` w/ backoff, forced `0` auto-retries for `irreversible=True` per `INV-1`, `ladder_hop` event emission), `AuditStore.append_step()`, `TrajectoryEntry` recording (`DIST-01`), and `CheckpointStore.save()`. Refactored `KernelLoop._run_steps()` (aligned `PlanStep.max_retries` `le=2`, reused `DEFAULT_POLL_INTERVAL_S`/`DEFAULT_POLL_TIMEOUT_S`, index-based `VERIFYING -> EXECUTING`) and `execute_live_dag()` + `LIVE-01` expand substeps (`merlin/runtime.py`) onto `KernelLoop.execute_step()` with monotonic `next_step_idx` and `completed_node_ids: set[str]`. Consolidated `lookup_dotted()`/`resolve_arg(..., strict_full_ref=False)` in `merlin/core/planning/scheduler.py` (preserving unknown embedded `$tokens`); wired `trajectory_store=traj_store` in `merlin/clients/cli/app.py`; updated `tests/unit/test_cli_live_full.py` import. **Verified:** `ruff` clean, `mypy` clean (`67` files), `0` `TODO`s in `merlin/core/`, **`168 passed`** (incl. 4 new tests in `tests/unit/test_arch01a_single_loop.py`), and live Chrome E2E `run-e4aaaa2d4c0b` (`artifacts/live_arch01a_bata.db`: `COMPLETED`, `steps=9`, `traj_count=9`, `llm_calls=10`, `INV-1=0`, `INV-6=True`, `$0.00`, `D:\Shoes_Summary.csv` `443 bytes` / `16` ascending page-1 items). **`NFR-7` / `AC-11` disclosure:** `6` Phase 2 `merlin/core/` revisions (`13` total).
 
-### 3. Deferred Backlog & Scheduled Phase 3–5 Follow-Ups (Do Not Pull Into PR #29)
-- [ ] **LIVE-05 (`ARCH-01b`, Class C per Doc 2 §7)** — Infinite scroll / multi-page collection (`25`/`50` items) + variant sizes/colors (`FR-ACT-10` public JSON/API-first where ToS-compliant, fallback to bounded scroll/detail extract).
-- [ ] **LIVE-06** — Optional `include_links` / `include_media_alt` mode on `browser.extract` so product slugs / `img[alt]` are preserved for catalog tasks.
-- [ ] **LIVE-07** — Optional `browser.wait` tool in `registry.json` + `executors.py` with configurable `max_wait_s` cap (`0` `merlin/core/` edits).
-- [ ] **FU-01..06** — Gemini Vision `0-1000` -> pixel bounds; MDN scroll clamping / Turbo SPA / Tavily `time_range`; `distiller.py:_infer_gate_kind()` (`M3.1`); `replay.py` `perceive()` vs `NFR-2` (`M3.2`); `gates_prompt.py` WS transport (`GATE-06`/Ph5); `pool_discover.py` & `kernel_changelog.py`.
+### 3. Pre-Phase-3 Safety Check & Scheduled Phase 3–5 Backlog (Separate Atomic PRs)
 
----
+#### A. Pre-Phase-3 Safety Audit (Tiny Standalone PR Before Authenticated Flows / `GM-3`)
+- [ ] **SEC-1-ACT (`S1/S2` | `SEC-1`, `NFR-9`, `INV-2`)** — `AuditStore.append_step()` (`merlin/core/audit.py`) stores `action_json` verbatim (passwords are already masked in `read_back_value` and `capture_screenshot()`). Audit/redact password-field `TypeAction.text` before persisting to `audit_steps` / `run_trajectories` (without breaking non-password replay tests).
+
+#### B. Phase 3 (`GM-3` — Amortization Engine, Separate PRs)
+- [ ] **M3.1 / DIST-02 (`S2` | `FR-PB-01..04`, `INV-2`)** — `distill_trajectory()` (`merlin/core/distiller.py`) raises `DistillationError` on any `verify_passed=False` row; select winning attempt trajectory for runs recovered via `FR-VER-03` retry or `FR-PLN-06` branch replan while keeping failed attempts logged (`FR-PB-01`). Also complete `DIST-03/04` (CI `INV-2` zero-literals scan) and **FU-03** (`_infer_gate_kind()` UUID/substring fix).
+- [ ] **M3.2 / RPLY-02..04 & FU-04** — Parameter rebinding (`x3` row files), playbook stats updater, and `replay.py` `perceive()` latency check vs `NFR-2` (`p50 <= 150 ms/step`, `0` LLM ledger rows).
+- [ ] **M3.3–M3.4 / HEAL-01..06** — Multi-signal fingerprints, weighted matcher (`>=0.9` / `0.6–0.9` / `<0.6`), scope-limited re-locate + `es.exe`, zero-touch `break -> heal -> continue -> update` loop, drift-injection rig (`HR`), and `R12` false-positive hunt.
+- [ ] **M3.5 / EVAL-05** — Freeze 20-task regression bed + PR gate hook (proven by red test); capture `docs/evidence/GM3/` (first-run / replay / break-heal).
+
+#### C. Deferred Class C Features & Minor Hygiene (Do Not Mix Into `ARCH-01a` or `M3.1`)
+- [ ] **LIVE-05 (`ARCH-01b`, Class C per Doc 2 §7)** — Infinite scroll / multi-page collection (`25`/`50` items) + variant sizes/colors (`FR-ACT-10` generic public JSON/API-first where ToS-compliant, zero site-specific logic in `merlin/core/` per `INV-5`, bounded `max_scrolls`/`max_pages`/`max_items` fallback).
+- [ ] **LIVE-06** — Optional `include_links` / `include_media_alt` mode on `browser.extract` so product slugs / `img[alt]` are preserved instead of generic catalog labels (e.g., `Bata - Men`).
+- [ ] **LIVE-07** — Optional `browser.wait` tool in `registry.json` + `executors.py` with configurable `max_wait_s` cap (`0` `merlin/core/` edits; Bata prompt requested `"wait for 1 sec"`).
+- [ ] **FU-01** — Gemini Vision `0–1000` -> pixel bounds normalization.
+- [ ] **FU-02** — MDN `browser.scroll` clamping / GitHub Turbo SPA settle / Tavily `time_range` recency.
+- [ ] **FU-05** — `gates_prompt.py` WebSocket transport (`GATE-06` / Phase 5).
+- [ ] **FU-06** — `pool_discover.py` defaults & `kernel_changelog.py` counts.
+- [ ] **P2-01 (`S3` hygiene)** — `browser.navigate` checks normalized host + HTTP `<400`, not page title (Doc 1 §6.5).
+- [ ] **CLI-RES (`S3` note)** — `merlin resume --plan-file` accepts `RunPlan` JSON only (matches `CLI-04`/`KRN-03`); `execute_live_dag()` stores `DagPlan` JSON in `audit_runs.plan_json`. Decide in Phase 3/5 whether `--live` DAG resume should accept `DagPlan` JSON.
+- [ ] **Tooling (`Doc 5 §7.2`)** — `pytest-cov` not installed in `.venv`, so `core/` `>=70%` line coverage remains unmeasured locally.
+- [ ] **Repo hygiene** — Keep `FYP_Project.zip` and `artifacts/*.db` untracked (never `git add .`).---
 
 ## 1. Working Rules (Mandatory for Any AI Helping on MERLIN)
 

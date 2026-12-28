@@ -809,6 +809,15 @@ def _resolve_live_arg(value: Any, outputs: Mapping[str, Any]) -> Any:
     return resolve_arg(value, outputs, strict_full_ref=True)
 
 
+def _targets_password_element(rendered: RenderedCompactState, action: Action) -> bool:
+    if not isinstance(action, TypeAction):
+        return False
+    for compact_n, elem in rendered.element_map.items():
+        if resolve_adapter_element_id(rendered, compact_n) == action.n:
+            return elem.is_password
+    return False
+
+
 def _validate_gate_edit(tool_name: str, edited_obj: Action) -> str | None:
     if tool_name == "fs.delete":
         if not isinstance(edited_obj, FsAction) or edited_obj.op != "delete":
@@ -1277,6 +1286,12 @@ async def execute_live_dag(
         ) -> None:
             _mirror_new_llm_calls(_si)
 
+        def _is_sensitive_cb(
+            act: Action,
+            _r: RenderedCompactState = rendered,
+        ) -> bool:
+            return _targets_password_element(_r, act)
+
         can_replan = (
             allow_replan and runtime.router is not None and replan_attempts < max_replan_attempts
         )
@@ -1305,6 +1320,7 @@ async def execute_live_dag(
             validate_gate_edit=_validate_edit_cb,
             is_gui_or_fs=is_gui_or_fs,
             on_after_attempt=_after_attempt_cb,
+            is_sensitive_action=_is_sensitive_cb,
         )
 
         if outcome.status == "HALTED":
@@ -1399,6 +1415,12 @@ async def execute_live_dag(
                 ) -> None:
                     _mirror_new_llm_calls(_si)
 
+                def _sub_is_sensitive_cb(
+                    act: Action,
+                    _r: RenderedCompactState = sub_rendered,
+                ) -> bool:
+                    return _targets_password_element(_r, act)
+
                 sub_can_replan = (
                     allow_replan
                     and runtime.router is not None
@@ -1428,6 +1450,7 @@ async def execute_live_dag(
                     validate_gate_edit=_validate_edit_cb,
                     is_gui_or_fs=True,
                     on_after_attempt=_sub_after_attempt_cb,
+                    is_sensitive_action=_sub_is_sensitive_cb,
                 )
                 if sub_outcome.status == "HALTED":
                     return _finish_report("HALTED", sub_outcome.error or "Kill switch triggered")

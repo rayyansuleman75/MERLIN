@@ -15,7 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from merlin.core.audit import AuditStore
 from merlin.core.compact import CompactPageState, RenderedCompactState, render_compact_state
-from merlin.core.dsl import Action, GateKind, ResultEnvelope, parse_action
+from merlin.core.dsl import Action, GateKind, ResultEnvelope, TypeAction, parse_action
 from merlin.core.gates import EvidencePack, GateQueue, GateRequest
 from merlin.core.kill_switch import KillSwitch
 from merlin.core.verify import (
@@ -272,6 +272,19 @@ StepPreVerifyFn = Callable[[Action | None, ResultEnvelope], VerificationResult |
 StepVerifyFn = Callable[[Action | None, ResultEnvelope], VerificationResult]
 StepEscalateFn = Callable[[VerificationResult], Awaitable[VerificationResult | None]]
 StepReplanFn = Callable[[VerificationResult, tuple[LadderHop, ...]], Awaitable[bool]]
+StepSensitiveFn = Callable[[Action], bool]
+
+
+def redact_type_action_json(action_json: str) -> str:
+    """Replace TypeAction.text with '***' so credentials never hit audit/traj (SEC-1)."""
+    try:
+        payload = json.loads(action_json)
+    except json.JSONDecodeError:
+        return action_json
+    if isinstance(payload, dict) and payload.get("verb") == "type" and "text" in payload:
+        payload["text"] = "***"
+        return json.dumps(payload, ensure_ascii=False)
+    return action_json
 
 
 class KernelLoop:
@@ -519,6 +532,15 @@ class KernelLoop:
             ) -> ResultEnvelope:
                 return await self._act(act_obj if act_obj is not None else _default, _si)
 
+            def _is_sensitive_step(
+                act_obj: Action,
+                _r: RenderedCompactState = rendered,
+            ) -> bool:
+                if not isinstance(act_obj, TypeAction):
+                    return False
+                elem = _r.element_map.get(act_obj.n)
+                return elem.is_password if elem is not None else False
+
             outcome = await self.execute_step(
                 run_id=run_id,
                 step_index=step.step_index,
@@ -532,6 +554,7 @@ class KernelLoop:
                 gate_kind=step.gate_kind,
                 max_retries=step.max_retries,
                 prior_completed=tuple(completed),
+                is_sensitive_action=_is_sensitive_step,
             )
             if outcome.status == "HALTED":
                 return self._halt_and_report(
@@ -612,12 +635,18 @@ class KernelLoop:
         validate_gate_edit: StepGateEditValidator | None = None,
         is_gui_or_fs: bool = True,
         on_after_attempt: Callable[[Action | None, ResultEnvelope], None] | None = None,
+        is_sensitive_action: StepSensitiveFn | None = None,
     ) -> StepOutcome:
         """Execute one step via the canonical gate -> VER-03 ladder -> audit/traj/ckpt path."""
         if self._kill.is_triggered():
             reason = self._kill.info.reason if self._kill.info is not None else "halted"
             return StepOutcome(status="HALTED", action=action, error=reason)
 
+        is_sensitive = (
+            is_sensitive_action(action)
+            if (action is not None and is_sensitive_action is not None)
+            else False
+        )
         needs_unverified_gate = (
             self._require_postcondition
             and is_gui_or_fs
@@ -637,6 +666,11 @@ class KernelLoop:
                 if self._screenshot_on_gate is not None
                 else None
             )
+            evidence_action_json = (
+                redact_type_action_json(intended_action_json)
+                if is_sensitive
+                else intended_action_json
+            )
             self.machine.transition("GATE_WAIT")
             self._gates.open_gate(
                 GateRequest(
@@ -646,7 +680,7 @@ class KernelLoop:
                     kind=eff_kind,
                     evidence=EvidencePack(
                         compact_state=compact_state,
-                        intended_action=intended_action_json,
+                        intended_action=evidence_action_json,
                         screenshot_path=shot_path,
                         diff_summary=description,
                         reason=eff_reason,
@@ -687,16 +721,28 @@ class KernelLoop:
                             gate_id=gate_id,
                             error=edit_err,
                         )
-                original_json = intended_action_json
+                original_json = (
+                    redact_type_action_json(intended_action_json)
+                    if is_sensitive
+                    else intended_action_json
+                )
                 action = edited_obj
                 intended_action_json = action.model_dump_json()
+                is_sensitive = (
+                    is_sensitive_action(action) if is_sensitive_action is not None else False
+                )
+                emitted_edited_json = (
+                    redact_type_action_json(intended_action_json)
+                    if is_sensitive
+                    else intended_action_json
+                )
                 self._emit(
                     "gate_edited",
                     {
                         "run_id": run_id,
                         "gate_id": gate_id,
                         "original_action": original_json,
-                        "edited_action": intended_action_json,
+                        "edited_action": emitted_edited_json,
                     },
                 )
 
@@ -779,11 +825,20 @@ class KernelLoop:
             )
         last_verify = ladder_out.last_result
 
+        final_sensitive = is_sensitive or (
+            isinstance(last_result.output, dict)
+            and last_result.output.get("is_password") is True
+        )
+        persisted_action_json = (
+            redact_type_action_json(intended_action_json)
+            if final_sensitive
+            else intended_action_json
+        )
         self._audit.append_step(
             run_id=run_id,
             step_index=step_index,
             compact_state=compact_state,
-            action_json=intended_action_json,
+            action_json=persisted_action_json,
             result_json=last_result.model_dump_json(),
             verify_json=last_verify.model_dump_json(),
             irreversible=irreversible,
@@ -795,7 +850,7 @@ class KernelLoop:
                     run_id=run_id,
                     step_index=step_index,
                     compact_state=compact_state,
-                    action_json=intended_action_json,
+                    action_json=persisted_action_json,
                     verify_passed=last_verify.passed,
                     verify_reason=last_verify.reason,
                     gate_id=gate_id,
