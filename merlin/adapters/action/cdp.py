@@ -578,6 +578,8 @@ class WebActuator:
     async def read(self, action: ReadAction) -> dict[str, Any]:
         page = await self._get_page()
         locator = await self._locate_element(page, action.n)
+        if await self._is_password_input(locator):
+            return {"read_n": action.n, "value": "***", "is_password": True}
         val = await self._read_locator_value(locator)
         return {"read_n": action.n, "value": val}
 
