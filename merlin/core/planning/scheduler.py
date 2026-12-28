@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 import time
 from collections.abc import Awaitable, Callable, Mapping
@@ -15,7 +16,7 @@ from merlin.core.planning.validator import DagNode, DagPlan, PlanValidationError
 from merlin.pool.bucket import BucketRegistry
 
 DEFAULT_SERIAL_PREFIXES: tuple[str, ...] = ("browser.", "uia.")
-_REF_FULL_RE = re.compile(r"^\$([a-zA-Z_][a-zA-Z0-9_]*)((?:\.[a-zA-Z0-9_]+)*)$")
+_REF_TOKEN_RE = re.compile(r"\$([a-zA-Z_][a-zA-Z0-9_]*)((?:\.[a-zA-Z0-9_]+)*)")
 
 NodeExecutor = Callable[[DagNode, dict[str, Any]], Awaitable[Any]]
 
@@ -40,27 +41,66 @@ class ScheduleReport(BaseModel):
     total_duration_ms: float
 
 
-def _resolve_arg(value: Any, outputs: Mapping[str, Any]) -> Any:
+def lookup_dotted(outputs: Mapping[str, Any], root: str, dotted: str) -> Any:
+    """Resolve a dotted $root.path (with numeric list indices) against outputs."""
+    if root not in outputs:
+        raise KeyError(f"Unresolved output root: ${root}")
+    cur: Any = outputs[root]
+    if dotted:
+        for part in dotted.lstrip(".").split("."):
+            if isinstance(cur, Mapping) and part in cur:
+                cur = cur[part]
+            elif isinstance(cur, (list, tuple)) and part.isdigit():
+                list_idx = int(part)
+                if 0 <= list_idx < len(cur):
+                    cur = cur[list_idx]
+                else:
+                    raise IndexError(
+                        f"Output list index out of range: ${root}{dotted} (len={len(cur)})"
+                    )
+            else:
+                raise KeyError(f"Unresolved output path: ${root}{dotted}")
+    return cur
+
+
+def resolve_arg(
+    value: Any,
+    outputs: Mapping[str, Any],
+    *,
+    strict_full_ref: bool = False,
+) -> Any:
+    """Resolve $output references; leaves unknown embedded $tokens untouched."""
     if isinstance(value, str):
-        match = _REF_FULL_RE.fullmatch(value.strip())
-        if match:
-            root = match.group(1)
-            dotted = match.group(2)
-            if root in outputs:
-                cur: Any = outputs[root]
-                if dotted:
-                    for part in dotted.lstrip(".").split("."):
-                        if isinstance(cur, Mapping) and part in cur:
-                            cur = cur[part]
-                        else:
-                            raise KeyError(f"Unresolved output path: {value!r}")
-                return cur
-        return value
+        trimmed = value.strip()
+        full = _REF_TOKEN_RE.fullmatch(trimmed)
+        if full:
+            if full.group(1) in outputs or strict_full_ref:
+                return lookup_dotted(outputs, full.group(1), full.group(2))
+            return value
+
+        def _repl(match: re.Match[str]) -> str:
+            if match.group(1) not in outputs:
+                return match.group(0)
+            val = lookup_dotted(outputs, match.group(1), match.group(2))
+            if isinstance(val, dict) and isinstance(val.get("text"), str):
+                return str(val["text"])
+            if isinstance(val, (dict, list)):
+                return json.dumps(val, ensure_ascii=False)
+            return str(val)
+
+        return _REF_TOKEN_RE.sub(_repl, value)
     if isinstance(value, list):
-        return [_resolve_arg(v, outputs) for v in value]
+        return [resolve_arg(v, outputs, strict_full_ref=strict_full_ref) for v in value]
     if isinstance(value, dict):
-        return {k: _resolve_arg(v, outputs) for k, v in value.items()}
+        return {
+            k: resolve_arg(v, outputs, strict_full_ref=strict_full_ref)
+            for k, v in value.items()
+        }
     return value
+
+
+_lookup_dotted = lookup_dotted
+_resolve_arg = resolve_arg
 
 
 def build_execution_levels(

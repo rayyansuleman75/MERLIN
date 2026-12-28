@@ -37,6 +37,7 @@ from merlin.adapters.perception.uia import UiaDesktopManager
 from merlin.adapters.tools.executors import NotifyFn, SearchFn, ToolFn, build_default_tool_executors
 from merlin.core.audit import ArtifactStore, AuditStore
 from merlin.core.compact import CompactPageState, RenderedCompactState, render_compact_state
+from merlin.core.distiller import TrajectoryStore
 from merlin.core.dsl import (
     Action,
     ActionDispatcher,
@@ -54,19 +55,32 @@ from merlin.core.dsl import (
     TypeAction,
     parse_action,
 )
-from merlin.core.gates import EvidencePack, GateQueue, GateRequest
+from merlin.core.gates import GateQueue
 from merlin.core.kill_switch import KillSwitch
-from merlin.core.loop import CheckpointStore, EventHook, KernelState, PlanStep, RunPlan, RunStatus
+from merlin.core.loop import (
+    CheckpointStore,
+    EventHook,
+    KernelLoop,
+    KernelState,
+    PlanStep,
+    RunPlan,
+    RunStatus,
+    TrajectoryEntry,
+    TrajectoryHook,
+)
 from merlin.core.planning import DagNode, DagPlan, ToolRegistry, topological_order
+from merlin.core.planning.planner import replan_failed_branch
+from merlin.core.planning.scheduler import resolve_arg
+from merlin.core.planning.validator import PlanValidationError
 from merlin.core.verify import (
     DEFAULT_POLL_INTERVAL_S,
     DEFAULT_POLL_TIMEOUT_S,
+    LadderHop,
     ObservationContext,
     ObservedElement,
     UrlContainsSpec,
     VerificationResult,
     poll_postcondition,
-    requires_unverifiable_confirmation,
 )
 from merlin.pool import ChatMessage, ChatRequest, ModelRouter, PoolError, chat_json
 
@@ -791,48 +805,37 @@ class LiveDagReport(BaseModel):
     cost_usd: float
 
 
-def _lookup_dotted(outputs: Mapping[str, Any], root: str, dotted: str) -> Any:
-    if root not in outputs:
-        raise KeyError(f"Unresolved output reference: ${root}{dotted}")
-    cur: Any = outputs[root]
-    if dotted:
-        for part in dotted.lstrip(".").split("."):
-            if isinstance(cur, Mapping) and part in cur:
-                cur = cur[part]
-            elif isinstance(cur, (list, tuple)) and part.isdigit():
-                list_idx = int(part)
-                if 0 <= list_idx < len(cur):
-                    cur = cur[list_idx]
-                else:
-                    raise IndexError(
-                        f"Output list index out of range: ${root}{dotted} (len={len(cur)})"
-                    )
-            else:
-                raise KeyError(f"Unresolved output path: ${root}{dotted}")
-    return cur
-
-
 def _resolve_live_arg(value: Any, outputs: Mapping[str, Any]) -> Any:
-    if isinstance(value, str):
-        trimmed = value.strip()
-        full = _REF_TOKEN_RE.fullmatch(trimmed)
-        if full:
-            return _lookup_dotted(outputs, full.group(1), full.group(2))
+    return resolve_arg(value, outputs, strict_full_ref=True)
 
-        def _repl(match: re.Match[str]) -> str:
-            val = _lookup_dotted(outputs, match.group(1), match.group(2))
-            if isinstance(val, dict) and isinstance(val.get("text"), str):
-                return str(val["text"])
-            if isinstance(val, (dict, list)):
-                return json.dumps(val, ensure_ascii=False)
-            return str(val)
 
-        return _REF_TOKEN_RE.sub(_repl, value)
-    if isinstance(value, list):
-        return [_resolve_live_arg(v, outputs) for v in value]
-    if isinstance(value, dict):
-        return {k: _resolve_live_arg(v, outputs) for k, v in value.items()}
-    return value
+def _validate_gate_edit(tool_name: str, edited_obj: Action) -> str | None:
+    if tool_name == "fs.delete":
+        if not isinstance(edited_obj, FsAction) or edited_obj.op != "delete":
+            return (
+                f"Gate edited fs.delete to incompatible action "
+                f"{edited_obj.verb!r}; refusing execution."
+            )
+        return None
+    if isinstance(edited_obj, FsAction):
+        return f"Gate edited GUI tool {tool_name!r} to FsAction; refusing execution."
+    return None
+
+
+def _http_status_precheck(
+    node: DagNode,
+    _action: Action | None,
+    result: ResultEnvelope,
+) -> VerificationResult | None:
+    if node.tool == "browser.navigate" and isinstance(result.output, dict):
+        http_status = result.output.get("status")
+        if isinstance(http_status, int) and http_status >= 400:
+            return VerificationResult(
+                passed=False,
+                kind="http_status",
+                reason=f"navigate returned HTTP {http_status}",
+            )
+    return None
 
 
 def _build_action_for_node(
@@ -971,20 +974,66 @@ async def execute_live_dag(
     poll_timeout_s: float = DEFAULT_POLL_TIMEOUT_S,
     require_postcondition: bool = False,
     max_expand_substeps: int = 2,
+    trajectory_store: TrajectoryStore | None = None,
+    on_trajectory: TrajectoryHook | None = None,
+    allow_replan: bool = True,
+    max_replan_attempts: int = 1,
+    backoff_base_s: float = 0.2,
+    max_retries: int = 2,
 ) -> LiveDagReport:
-    """Execute a full mixed GUI + non-GUI DagPlan preserving $outputs and INV-1/INV-6."""
+    """Execute a mixed GUI + tool DagPlan via canonical KernelLoop (ARCH-01a)."""
     t0 = time.perf_counter()
-    ordered = topological_order(dag, registry)
+
+    def _emit(ev_type: str, payload: dict[str, Any]) -> None:
+        if on_event is not None:
+            on_event(ev_type, payload)
+
+    def _record_traj(entry: TrajectoryEntry) -> None:
+        if trajectory_store is not None:
+            trajectory_store.record(entry)
+        if on_trajectory is not None:
+            on_trajectory(entry)
+
+    loop = KernelLoop(
+        audit_store=audit_store,
+        gate_queue=gate_queue,
+        checkpoint_store=checkpoint_store,
+        kill_switch=kill_switch,
+        perceive=runtime.perceive,
+        decide=runtime.decide,
+        act=runtime.act,
+        probe=runtime.probe,
+        on_trajectory=(
+            _record_traj
+            if (trajectory_store is not None or on_trajectory is not None)
+            else None
+        ),
+        on_event=on_event,
+        screenshot_on_gate=runtime.capture_gate_screenshot,
+        poll_interval_s=poll_interval_s,
+        poll_timeout_s=poll_timeout_s,
+        require_postcondition=require_postcondition,
+        compact_max_tokens=runtime.decide_compact_tokens,
+        backoff_base_s=backoff_base_s,
+    )
+    loop.machine.transition("PLANNING")
+    current_dag = dag
+    ordered = topological_order(current_dag, registry)
     runtime.set_run_id(run_id)
     try:
         audit_store.get_run_record(run_id)
         audit_store.update_run_plan(
             run_id=run_id,
-            task_text=dag.task,
-            plan_json=dag.model_dump_json(),
+            task_text=current_dag.task,
+            plan_json=current_dag.model_dump_json(),
         )
     except KeyError:
-        audit_store.start_run(run_id=run_id, task_text=dag.task, plan_json=dag.model_dump_json())
+        audit_store.start_run(
+            run_id=run_id, task_text=current_dag.task, plan_json=current_dag.model_dump_json()
+        )
+
+    loop.machine.transition("VALIDATING")
+    loop.machine.transition("EXECUTING")
 
     run_cost_usd = 0.0
     seen_ledger_ids: set[int] = set()
@@ -1030,15 +1079,15 @@ async def execute_live_dag(
 
     outputs: dict[str, Any] = {}
     completed: list[int] = []
+    completed_node_ids: set[str] = set()
     final_output: Any = None
     last_verified: int | None = None
-
-    def _emit(ev_type: str, payload: dict[str, Any]) -> None:
-        if on_event is not None:
-            on_event(ev_type, payload)
+    next_step_idx = 0
+    cursor = 0
+    replan_attempts = 0
 
     def _finish_report(status: RunStatus, reason: str) -> LiveDagReport:
-        _mirror_new_llm_calls(step_index=max(0, len(completed)))
+        _mirror_new_llm_calls(step_index=max(0, next_step_idx - 1))
         ckpt_state: KernelState = "REPORTING" if status == "COMPLETED" else "HALTED"
         checkpoint_store.save(
             run_id=run_id,
@@ -1053,7 +1102,7 @@ async def execute_live_dag(
             run_id=run_id,
             status=status,
             steps_total=len(ordered),
-            steps_completed=len(completed),
+            steps_completed=len(completed_node_ids),
             outputs=outputs,
             final_output=final_output,
             duration_ms=round((time.perf_counter() - t0) * 1000.0, 2),
@@ -1062,12 +1111,68 @@ async def execute_live_dag(
             cost_usd=round(run_cost_usd, 6),
         )
         audit_store.finish_run(run_id=run_id, status=status, report_json=rep.model_dump_json())
+        if status == "HALTED":
+            if loop.machine.state != "HALTED":
+                loop.machine.transition("HALTED")
+        else:
+            if loop.machine.state != "REPORTING":
+                loop.machine.transition("REPORTING")
+        loop.machine.transition("IDLE")
         _emit("run_finished", {"run_id": run_id, "status": status})
         return rep
 
-    for idx, node in enumerate(ordered):
+    async def _run_branch_replan(
+        failed_node: DagNode,
+        step_idx: int,
+        fail_reason: str,
+    ) -> DagPlan | None:
+        nonlocal replan_attempts
+        if not allow_replan or runtime.router is None or replan_attempts >= max_replan_attempts:
+            return None
+        replan_attempts += 1
+        loop.machine.transition("REPLANNING")
+        try:
+            re_plan = await replan_failed_branch(
+                runtime.router,
+                registry,
+                current_dag,
+                failed_node_id=failed_node.id,
+                failure_reason=fail_reason,
+                completed_node_ids=frozenset(completed_node_ids),
+                request_id=f"{run_id}-replan-s{step_idx}",
+            )
+        except (PlanValidationError, PoolError, KeyError) as replan_exc:
+            logger.warning("Replanner could not recover branch: %s", replan_exc)
+            return None
+        audit_store.update_run_plan(
+            run_id=run_id,
+            task_text=re_plan.task,
+            plan_json=re_plan.model_dump_json(),
+        )
+        _emit(
+            "branch_replanned",
+            {
+                "run_id": run_id,
+                "failed_node_id": failed_node.id,
+                "reason": fail_reason,
+            },
+        )
+        return re_plan
+
+    while cursor < len(ordered):
+        node = ordered[cursor]
+        if node.id in completed_node_ids:
+            cursor += 1
+            continue
+
         if kill_switch.is_triggered():
             return _finish_report("HALTED", "Kill switch triggered")
+
+        if loop.machine.state == "VERIFYING":
+            loop.machine.transition("EXECUTING")
+
+        step_idx = next_step_idx
+        next_step_idx += 1
 
         spec = registry.get(node.tool)
         resolved_args = {k: _resolve_live_arg(v, outputs) for k, v in node.args.items()}
@@ -1077,6 +1182,12 @@ async def execute_live_dag(
         action_obj: Action | None = None
         expect: UrlContainsSpec | None = None
         intended_json = json.dumps({"tool": node.tool, "args": resolved_args}, sort_keys=True)
+        rendered = RenderedCompactState(
+            text=compact_text,
+            token_count=0,
+            total_candidates=0,
+            retained_count=0,
+        )
 
         if is_gui_or_fs:
             if node.tool != "fs.delete":
@@ -1085,13 +1196,9 @@ async def execute_live_dag(
                     raw_state, max_tokens=runtime.decide_compact_tokens
                 )
                 compact_text = rendered.text
+                raw_url = raw_state.url
             else:
-                rendered = RenderedCompactState(
-                    text=compact_text,
-                    token_count=0,
-                    total_candidates=0,
-                    retained_count=0,
-                )
+                raw_url = None
 
             action_obj, expect = _build_action_for_node(node, resolved_args)
             if action_obj is None:
@@ -1099,108 +1206,153 @@ async def execute_live_dag(
                 desc = node.description or f"Execute {node.tool}"
                 args_json = json.dumps(clean_args, sort_keys=True)
                 pstep = PlanStep(
-                    step_index=idx,
+                    step_index=step_idx,
                     description=f"[{node.tool}] {desc} | args={args_json}",
                     irreversible=spec.irreversible,
                     gate_kind=spec.default_gate,
                 )
-                action_obj = await _decide_for_step(runtime, pstep, rendered, raw_state.url)
+                action_obj = await _decide_for_step(runtime, pstep, rendered, raw_url)
             intended_json = action_obj.model_dump_json()
 
-        gate_id: str | None = None
-        needs_unverified_gate = require_postcondition and is_gui_or_fs and (
-            requires_unverifiable_confirmation(expect, irreversible=spec.irreversible)
+        replanned_dag: DagPlan | None = None
+
+        async def _act_cb(
+            act_obj: Action | None,
+            _n: DagNode = node,
+            _ra: dict[str, Any] = resolved_args,
+            _si: int = step_idx,
+        ) -> ResultEnvelope:
+            if act_obj is not None:
+                return await runtime.act(act_obj, _si)
+            return await runtime.execute_tool(_n.tool, _ra, step_index=_si)
+
+        async def _escalate_cb(
+            _last_res: VerificationResult,
+            _exp: UrlContainsSpec | None = expect,
+        ) -> VerificationResult | None:
+            await runtime.perceive()
+            if _exp is None:
+                return None
+            return await poll_postcondition(
+                _exp,
+                runtime.probe,
+                poll_interval_s=poll_interval_s,
+                timeout_s=min(poll_timeout_s, 1.0),
+            )
+
+        async def _replan_cb(
+            ver_res: VerificationResult,
+            _hops: tuple[LadderHop, ...],
+            _n: DagNode = node,
+            _si: int = step_idx,
+        ) -> bool:
+            nonlocal replanned_dag
+            replanned_dag = await _run_branch_replan(_n, _si, ver_res.reason)
+            return replanned_dag is not None
+
+        def _pre_verify_cb(
+            act: Action | None,
+            res: ResultEnvelope,
+            _n: DagNode = node,
+        ) -> VerificationResult | None:
+            return _http_status_precheck(_n, act, res)
+
+        def _verify_cb(
+            act: Action | None,
+            res: ResultEnvelope,
+            _n: DagNode = node,
+        ) -> VerificationResult:
+            return _verify_live_step(_n, act, res, require_postcondition=require_postcondition)
+
+        def _validate_edit_cb(
+            edited: Action,
+            _t: str = node.tool,
+        ) -> str | None:
+            return _validate_gate_edit(_t, edited)
+
+        def _after_attempt_cb(
+            _act: Action | None,
+            _res: ResultEnvelope,
+            _si: int = step_idx,
+        ) -> None:
+            _mirror_new_llm_calls(_si)
+
+        can_replan = (
+            allow_replan and runtime.router is not None and replan_attempts < max_replan_attempts
         )
-        if spec.irreversible or spec.default_gate is not None or needs_unverified_gate:
-            gate_kind: GateKind = spec.default_gate or "G1"
-            gate_reason = (
-                "Unverifiable action requires ask_user confirmation (FR-VER-04)"
-                if needs_unverified_gate and not spec.irreversible and spec.default_gate is None
-                else f"Required gate before {node.tool}"
+        outcome = await loop.execute_step(
+            run_id=run_id,
+            step_index=step_idx,
+            description=node.description or node.tool,
+            compact_state=compact_text,
+            action=action_obj,
+            intended_action_json=intended_json,
+            act_fn=_act_cb,
+            expect=expect,
+            irreversible=spec.irreversible,
+            gate_kind=spec.default_gate,
+            gate_reason_override=(
+                f"Required gate before {node.tool}"
+                if (spec.irreversible or spec.default_gate is not None)
+                else None
+            ),
+            max_retries=max_retries,
+            prior_completed=tuple(completed),
+            pre_verify=_pre_verify_cb,
+            verify_fallback=_verify_cb,
+            escalate_fn=_escalate_cb if (is_gui_or_fs and node.tool != "fs.delete") else None,
+            replan_fn=_replan_cb if can_replan else None,
+            validate_gate_edit=_validate_edit_cb,
+            is_gui_or_fs=is_gui_or_fs,
+            on_after_attempt=_after_attempt_cb,
+        )
+
+        if outcome.status == "HALTED":
+            return _finish_report("HALTED", outcome.error or "Kill switch triggered")
+        if outcome.status == "ABORTED":
+            return _finish_report("ABORTED", outcome.error or f"Operator aborted {outcome.gate_id}")
+        if outcome.status == "REPLAN" and replanned_dag is not None:
+            current_dag = replanned_dag
+            ordered = topological_order(current_dag, registry)
+            cursor = 0
+            loop.machine.transition("VALIDATING")
+            loop.machine.transition("EXECUTING")
+            continue
+        if outcome.status != "VERIFIED":
+            return _finish_report(
+                "FAILED",
+                f"Step {step_idx} ({node.tool}) failed: {outcome.error or 'verification failed'}",
             )
-            gate_id = f"{run_id}-s{idx}-{gate_kind}"
-            shot_path = await runtime.capture_gate_screenshot(run_id, idx, gate_kind)
-            gate_queue.open_gate(
-                GateRequest(
-                    gate_id=gate_id,
-                    run_id=run_id,
-                    step_index=idx,
-                    kind=gate_kind,
-                    evidence=EvidencePack(
-                        compact_state=compact_text,
-                        intended_action=intended_json,
-                        screenshot_path=shot_path,
-                        diff_summary=node.description or node.tool,
-                        reason=gate_reason,
-                    ),
-                )
-            )
-            _emit("gate_wait", {"run_id": run_id, "gate_id": gate_id, "kind": gate_kind})
-            decision = await gate_queue.wait_for_decision(gate_id)
-            if decision.outcome == "abort":
-                return _finish_report("ABORTED", f"Operator aborted gate {gate_id}")
-            if decision.outcome == "edit" and decision.edited_action is not None:
-                if not is_gui_or_fs:
-                    return _finish_report(
-                        "FAILED",
-                        f"Gate {gate_id} returned edit for non-GUI tool {node.tool!r}; "
-                        "refusing to run unedited action.",
-                    )
-                edited_obj = parse_action(decision.edited_action)
-                if node.tool == "fs.delete":
-                    if not isinstance(edited_obj, FsAction) or edited_obj.op != "delete":
-                        return _finish_report(
-                            "FAILED",
-                            f"Gate {gate_id} edited fs.delete to incompatible action "
-                            f"{edited_obj.verb!r}; refusing execution.",
-                        )
-                elif isinstance(edited_obj, FsAction):
-                    return _finish_report(
-                        "FAILED",
-                        f"Gate {gate_id} edited GUI tool {node.tool!r} to FsAction; "
-                        "refusing execution.",
-                    )
-                original_intended_json = intended_json
-                action_obj = edited_obj
-                intended_json = action_obj.model_dump_json()
-                _emit(
-                    "gate_edited",
-                    {
-                        "run_id": run_id,
-                        "gate_id": gate_id,
-                        "original_action": original_intended_json,
-                        "edited_action": intended_json,
-                    },
-                )
 
-        if action_obj is not None:
-            result = await runtime.act(action_obj, idx)
-        else:
-            result = await runtime.execute_tool(node.tool, resolved_args, step_index=idx)
+        completed.append(step_idx)
+        last_verified = step_idx
+        last_result = outcome.result
+        last_action = outcome.action
+        last_rendered = rendered
 
-        _mirror_new_llm_calls(step_index=idx)
-
-        # LIVE-01 Layer 2: clicking a collapsed ARIA/details control that didn't navigate
-        # re-observes the revealed panel and allows bounded follow-up action(s).
+        # LIVE-01 Layer 2: collapsed control clicks run bounded follow-ups via KernelLoop.
+        triggered_replan = False
         if (
-            action_obj is not None
+            last_action is not None
             and is_gui_or_fs
-            and result.success
+            and last_result is not None
+            and last_result.success
             and max_expand_substeps > 0
-            and isinstance(result.output, dict)
-            and not result.output.get("navigated")
-            and _clicked_was_collapsed(rendered, action_obj)
+            and isinstance(last_result.output, dict)
+            and not last_result.output.get("navigated")
+            and _clicked_was_collapsed(last_rendered, last_action)
         ):
-            for sub_idx in range(1, max_expand_substeps + 1):
+            for _sub_idx in range(1, max_expand_substeps + 1):
                 if kill_switch.is_triggered():
                     return _finish_report("HALTED", "Kill switch triggered")
                 sub_raw = await runtime.perceive()
                 sub_rendered = render_compact_state(
                     sub_raw, max_tokens=runtime.decide_compact_tokens
                 )
+                sub_step_idx = next_step_idx
                 sub_desc = node.description or f"Execute {node.tool}"
                 sub_step = PlanStep(
-                    step_index=idx,
+                    step_index=sub_step_idx,
                     description=(
                         f"[{node.tool}] {sub_desc} "
                         "(previous click expanded a collapsed control; take the next "
@@ -1213,132 +1365,114 @@ async def execute_live_dag(
                 sub_action = await _decide_for_step(
                     runtime, sub_step, sub_rendered, sub_raw.url, allow_done=True
                 )
-                _mirror_new_llm_calls(step_index=idx)
+                _mirror_new_llm_calls(step_index=sub_step_idx)
                 if sub_action.verb == "done":
                     break
 
-                prev_verify = _verify_live_step(
-                    node,
-                    action_obj,
-                    result,
-                    require_postcondition=require_postcondition,
+                next_step_idx += 1
+                if loop.machine.state == "VERIFYING":
+                    loop.machine.transition("EXECUTING")
+
+                sub_replanned_dag: DagPlan | None = None
+
+                async def _sub_act_cb(
+                    act_obj: Action | None,
+                    _default: Action = sub_action,
+                    _si: int = sub_step_idx,
+                ) -> ResultEnvelope:
+                    return await runtime.act(act_obj if act_obj is not None else _default, _si)
+
+                async def _sub_replan_cb(
+                    ver_res: VerificationResult,
+                    _hops: tuple[LadderHop, ...],
+                    _n: DagNode = node,
+                    _si: int = sub_step_idx,
+                ) -> bool:
+                    nonlocal sub_replanned_dag
+                    sub_replanned_dag = await _run_branch_replan(_n, _si, ver_res.reason)
+                    return sub_replanned_dag is not None
+
+                def _sub_after_attempt_cb(
+                    _act: Action | None,
+                    _res: ResultEnvelope,
+                    _si: int = sub_step_idx,
+                ) -> None:
+                    _mirror_new_llm_calls(_si)
+
+                sub_can_replan = (
+                    allow_replan
+                    and runtime.router is not None
+                    and replan_attempts < max_replan_attempts
                 )
-                audit_store.append_step(
+                sub_outcome = await loop.execute_step(
                     run_id=run_id,
-                    step_index=idx,
-                    compact_state=compact_text,
-                    action_json=intended_json,
-                    result_json=result.model_dump_json(),
-                    verify_json=prev_verify.model_dump_json(),
+                    step_index=sub_step_idx,
+                    description=sub_desc,
+                    compact_state=sub_rendered.text,
+                    action=sub_action,
+                    intended_action_json=sub_action.model_dump_json(),
+                    act_fn=_sub_act_cb,
+                    expect=None,
                     irreversible=spec.irreversible,
-                    gate_id=gate_id,
+                    gate_kind=spec.default_gate,
+                    gate_reason_override=(
+                        f"Required gate before {node.tool} substep {_sub_idx}"
+                        if (spec.irreversible or spec.default_gate is not None)
+                        else None
+                    ),
+                    max_retries=max_retries,
+                    prior_completed=tuple(completed),
+                    verify_fallback=_verify_cb,
+                    escalate_fn=_escalate_cb,
+                    replan_fn=_sub_replan_cb if sub_can_replan else None,
+                    validate_gate_edit=_validate_edit_cb,
+                    is_gui_or_fs=True,
+                    on_after_attempt=_sub_after_attempt_cb,
                 )
-
-                compact_text = sub_rendered.text
-                action_obj = sub_action
-                intended_json = action_obj.model_dump_json()
-                gate_id = None
-                if spec.irreversible or spec.default_gate is not None or needs_unverified_gate:
-                    sub_kind: GateKind = spec.default_gate or "G1"
-                    gate_id = f"{run_id}-s{idx}-sub{sub_idx}-{sub_kind}"
-                    sub_shot = await runtime.capture_gate_screenshot(run_id, idx, sub_kind)
-                    gate_queue.open_gate(
-                        GateRequest(
-                            gate_id=gate_id,
-                            run_id=run_id,
-                            step_index=idx,
-                            kind=sub_kind,
-                            evidence=EvidencePack(
-                                compact_state=compact_text,
-                                intended_action=intended_json,
-                                screenshot_path=sub_shot,
-                                diff_summary=sub_desc,
-                                reason=(
-                                    "Unverifiable action requires ask_user confirmation "
-                                    "(FR-VER-04)"
-                                    if needs_unverified_gate
-                                    and not spec.irreversible
-                                    and spec.default_gate is None
-                                    else f"Required gate before {node.tool} substep {sub_idx}"
-                                ),
-                            ),
-                        )
+                if sub_outcome.status == "HALTED":
+                    return _finish_report("HALTED", sub_outcome.error or "Kill switch triggered")
+                if sub_outcome.status == "ABORTED":
+                    return _finish_report(
+                        "ABORTED",
+                        sub_outcome.error or f"Operator aborted {sub_outcome.gate_id}",
                     )
-                    _emit("gate_wait", {"run_id": run_id, "gate_id": gate_id, "kind": sub_kind})
-                    sub_dec = await gate_queue.wait_for_decision(gate_id)
-                    if sub_dec.outcome == "abort":
-                        return _finish_report("ABORTED", f"Operator aborted gate {gate_id}")
-                    if sub_dec.outcome == "edit" and sub_dec.edited_action is not None:
-                        sub_edited = parse_action(sub_dec.edited_action)
-                        if isinstance(sub_edited, FsAction):
-                            return _finish_report(
-                                "FAILED",
-                                f"Gate {gate_id} edited GUI tool {node.tool!r} to FsAction; "
-                                "refusing execution.",
-                            )
-                        action_obj = sub_edited
-                        intended_json = action_obj.model_dump_json()
-
-                result = await runtime.act(action_obj, idx)
-                _mirror_new_llm_calls(step_index=idx)
-                if not result.success:
+                if sub_outcome.status == "REPLAN" and sub_replanned_dag is not None:
+                    current_dag = sub_replanned_dag
+                    ordered = topological_order(current_dag, registry)
+                    cursor = 0
+                    loop.machine.transition("VALIDATING")
+                    loop.machine.transition("EXECUTING")
+                    triggered_replan = True
                     break
-                if isinstance(result.output, dict) and result.output.get("navigated"):
+                if sub_outcome.status != "VERIFIED":
+                    return _finish_report(
+                        "FAILED",
+                        f"Step {sub_step_idx} ({node.tool}) substep failed: "
+                        f"{sub_outcome.error or 'verification failed'}",
+                    )
+
+                completed.append(sub_step_idx)
+                last_verified = sub_step_idx
+                last_result = sub_outcome.result
+                last_action = sub_outcome.action
+                last_rendered = sub_rendered
+                if (
+                    last_result is not None
+                    and isinstance(last_result.output, dict)
+                    and last_result.output.get("navigated")
+                ):
                     break
-                if not _clicked_was_collapsed(sub_rendered, action_obj):
+                if last_action is None or not _clicked_was_collapsed(last_rendered, last_action):
                     break
 
-        http_status = (
-            result.output.get("status")
-            if node.tool == "browser.navigate" and isinstance(result.output, dict)
-            else None
-        )
-        if not result.success:
-            verify_res = VerificationResult(
-                passed=False,
-                kind="action_result",
-                reason=result.error or "tool execution failed",
-            )
-        elif isinstance(http_status, int) and http_status >= 400:
-            verify_res = VerificationResult(
-                passed=False,
-                kind="http_status",
-                reason=f"navigate returned HTTP {http_status}",
-            )
-        elif expect is not None:
-            verify_res = await poll_postcondition(
-                expect,
-                runtime.probe,
-                poll_interval_s=poll_interval_s,
-                timeout_s=poll_timeout_s,
-            )
-        else:
-            verify_res = _verify_live_step(
-                node,
-                action_obj,
-                result,
-                require_postcondition=require_postcondition,
-            )
+        if triggered_replan:
+            continue
 
-        audit_store.append_step(
-            run_id=run_id,
-            step_index=idx,
-            compact_state=compact_text,
-            action_json=intended_json,
-            result_json=result.model_dump_json(),
-            verify_json=verify_res.model_dump_json(),
-            irreversible=spec.irreversible,
-            gate_id=gate_id,
-        )
+        completed_node_ids.add(node.id)
+        if last_result is not None:
+            final_output = last_result.output
+            if node.output is not None:
+                outputs[node.output] = last_result.output
+        cursor += 1
 
-        if not verify_res.passed:
-            return _finish_report("FAILED", f"Step {idx} ({node.tool}) failed: {verify_res.reason}")
-
-        completed.append(idx)
-        last_verified = idx
-        final_output = result.output
-        if node.output is not None:
-            outputs[node.output] = result.output
-        _emit("step_verified", {"run_id": run_id, "step_index": idx})
-
-    return _finish_report("COMPLETED", f"Completed {len(completed)}/{len(ordered)} steps.")
+    return _finish_report("COMPLETED", f"Completed {len(completed_node_ids)}/{len(ordered)} steps.")

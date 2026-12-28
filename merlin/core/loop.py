@@ -19,11 +19,15 @@ from merlin.core.dsl import Action, GateKind, ResultEnvelope, parse_action
 from merlin.core.gates import EvidencePack, GateQueue, GateRequest
 from merlin.core.kill_switch import KillSwitch
 from merlin.core.verify import (
+    DEFAULT_POLL_INTERVAL_S,
+    DEFAULT_POLL_TIMEOUT_S,
+    LadderHop,
     ObservationContext,
     Postcondition,
     VerificationResult,
     poll_postcondition,
     requires_unverifiable_confirmation,
+    run_failure_ladder,
 )
 
 KernelState = Literal[
@@ -104,7 +108,7 @@ class PlanStep(BaseModel):
     expect: Postcondition | None = None
     irreversible: bool = False
     gate_kind: GateKind | None = None
-    max_retries: int = Field(default=2, ge=0, le=5)
+    max_retries: int = Field(default=2, ge=0, le=2)
 
 
 class RunPlan(BaseModel):
@@ -242,6 +246,20 @@ class CheckpointStore:
         )
 
 
+class StepOutcome(BaseModel):
+    """Result of executing one step through KernelLoop's canonical lifecycle."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    status: Literal["VERIFIED", "FAILED", "REPLAN", "ABORTED", "HALTED"]
+    action: Action | None = None
+    result: ResultEnvelope | None = None
+    verify: VerificationResult | None = None
+    gate_id: str | None = None
+    hops: tuple[LadderHop, ...] = ()
+    error: str | None = None
+
+
 PerceiveFn = Callable[[], Awaitable[CompactPageState]]
 DecideFn = Callable[[PlanStep, RenderedCompactState], Awaitable[Action]]
 ActFn = Callable[[Action, int], Awaitable[ResultEnvelope]]
@@ -249,6 +267,11 @@ ProbeFn = Callable[[], Awaitable[ObservationContext]]
 TrajectoryHook = Callable[[TrajectoryEntry], Any]
 EventHook = Callable[[str, dict[str, Any]], None]
 GateScreenshotHook = Callable[[str, int, GateKind], Awaitable[str | None]]
+StepGateEditValidator = Callable[[Action], str | None]
+StepPreVerifyFn = Callable[[Action | None, ResultEnvelope], VerificationResult | None]
+StepVerifyFn = Callable[[Action | None, ResultEnvelope], VerificationResult]
+StepEscalateFn = Callable[[VerificationResult], Awaitable[VerificationResult | None]]
+StepReplanFn = Callable[[VerificationResult, tuple[LadderHop, ...]], Awaitable[bool]]
 
 
 class KernelLoop:
@@ -268,9 +291,11 @@ class KernelLoop:
         on_trajectory: TrajectoryHook | None = None,
         on_event: EventHook | None = None,
         screenshot_on_gate: GateScreenshotHook | None = None,
-        poll_interval_s: float = 0.25,
-        poll_timeout_s: float = 10.0,
+        poll_interval_s: float = DEFAULT_POLL_INTERVAL_S,
+        poll_timeout_s: float = DEFAULT_POLL_TIMEOUT_S,
         require_postcondition: bool = False,
+        compact_max_tokens: int | None = None,
+        backoff_base_s: float = 0.2,
     ) -> None:
         self._audit = audit_store
         self._gates = gate_queue
@@ -286,6 +311,8 @@ class KernelLoop:
         self._poll_interval_s = poll_interval_s
         self._poll_timeout_s = poll_timeout_s
         self._require_postcondition = require_postcondition
+        self._compact_max_tokens = compact_max_tokens
+        self._backoff_base_s = backoff_base_s
         self.machine = KernelStateMachine("IDLE")
 
     def _emit(self, event_type: str, payload: dict[str, Any]) -> None:
@@ -470,156 +497,72 @@ class KernelLoop:
                     trajectory_count=trajectory_count,
                     t0=t0,
                 )
+            if self.machine.state == "VERIFYING":
+                self.machine.transition("EXECUTING")
 
             raw_state = await self._perceive()
-            rendered = render_compact_state(raw_state)
-            action = (
+            rendered = (
+                render_compact_state(raw_state)
+                if self._compact_max_tokens is None
+                else render_compact_state(raw_state, max_tokens=self._compact_max_tokens)
+            )
+            step_action = (
                 step.action
                 if step.action is not None
                 else await self._decide(step, rendered)
             )
-            gate_id: str | None = None
 
-            needs_unverified_gate = self._require_postcondition and (
-                requires_unverifiable_confirmation(step.expect, irreversible=step.irreversible)
-            )
-            if step.irreversible or step.gate_kind is not None or needs_unverified_gate:
-                gate_kind: GateKind = step.gate_kind or "G1"
-                gate_reason = (
-                    "Unverifiable action requires ask_user confirmation (FR-VER-04)"
-                    if needs_unverified_gate and not step.irreversible and step.gate_kind is None
-                    else "Required safety gate before step execution"
-                )
-                gate_id = f"{run_id}-s{step.step_index}-{gate_kind}"
-                shot_path = (
-                    await self._screenshot_on_gate(run_id, step.step_index, gate_kind)
-                    if self._screenshot_on_gate is not None
-                    else None
-                )
-                self.machine.transition("GATE_WAIT")
-                self._gates.open_gate(
-                    GateRequest(
-                        gate_id=gate_id,
-                        run_id=run_id,
-                        step_index=step.step_index,
-                        kind=gate_kind,
-                        evidence=EvidencePack(
-                            compact_state=rendered.text,
-                            intended_action=action.model_dump_json(),
-                            screenshot_path=shot_path,
-                            diff_summary=step.description,
-                            reason=gate_reason,
-                        ),
-                    )
-                )
-                self._emit("gate_wait", {"run_id": run_id, "gate_id": gate_id, "kind": gate_kind})
-                decision = await self._gates.wait_for_decision(gate_id)
-                if decision.outcome == "abort":
-                    return self._finish(
-                        run_id=run_id,
-                        plan=plan,
-                        status="ABORTED",
-                        completed=completed,
-                        failed_count=failed_count,
-                        last_verified=last_verified,
-                        trajectory_count=trajectory_count,
-                        summary=f"Operator aborted gate {gate_id}.",
-                        t0=t0,
-                    )
-                if decision.outcome == "edit" and decision.edited_action is not None:
-                    action = parse_action(decision.edited_action)
-                if self._kill.is_triggered():
-                    return self._halt_and_report(
-                        run_id=run_id,
-                        plan=plan,
-                        completed=completed,
-                        failed_count=failed_count,
-                        last_verified=last_verified,
-                        trajectory_count=trajectory_count,
-                        t0=t0,
-                    )
-                self.machine.transition("EXECUTING")
+            async def _act_step(
+                act_obj: Action | None,
+                _default: Action = step_action,
+                _si: int = step.step_index,
+            ) -> ResultEnvelope:
+                return await self._act(act_obj if act_obj is not None else _default, _si)
 
-            step_ok = False
-            last_result = ResultEnvelope(
-                action_id=f"{run_id}-s{step.step_index}",
-                verb=action.verb,
-                success=False,
-                error="not executed",
-                latency_ms=0.0,
-            )
-            last_verify = VerificationResult(
-                passed=False,
-                kind=step.expect.kind if step.expect is not None else "none",
-                reason="not evaluated",
-            )
-
-            for attempt in range(step.max_retries + 1):
-                if self._kill.is_triggered():
-                    return self._halt_and_report(
-                        run_id=run_id,
-                        plan=plan,
-                        completed=completed,
-                        failed_count=failed_count,
-                        last_verified=last_verified,
-                        trajectory_count=trajectory_count,
-                        t0=t0,
-                    )
-                last_result = await self._act(action, step.step_index)
-                self.machine.transition("VERIFYING")
-                if not last_result.success:
-                    last_verify = VerificationResult(
-                        passed=False,
-                        kind="action_result",
-                        reason=last_result.error or "action failed",
-                    )
-                elif step.expect is None:
-                    last_verify = VerificationResult(
-                        passed=True,
-                        kind="none",
-                        reason="no postcondition specified",
-                    )
-                else:
-                    last_verify = await poll_postcondition(
-                        step.expect,
-                        self._probe,
-                        poll_interval_s=self._poll_interval_s,
-                        timeout_s=self._poll_timeout_s,
-                    )
-
-                if last_verify.passed:
-                    step_ok = True
-                    break
-                if attempt < step.max_retries:
-                    self.machine.transition("EXECUTING")
-
-            self._audit.append_step(
+            outcome = await self.execute_step(
                 run_id=run_id,
                 step_index=step.step_index,
+                description=step.description,
                 compact_state=rendered.text,
-                action_json=action.model_dump_json(),
-                result_json=last_result.model_dump_json(),
-                verify_json=last_verify.model_dump_json(),
+                action=step_action,
+                intended_action_json=step_action.model_dump_json(),
+                act_fn=_act_step,
+                expect=step.expect,
                 irreversible=step.irreversible,
-                gate_id=gate_id,
+                gate_kind=step.gate_kind,
+                max_retries=step.max_retries,
+                prior_completed=tuple(completed),
             )
-
-            if self._on_trajectory is not None:
-                self._on_trajectory(
-                    TrajectoryEntry(
-                        run_id=run_id,
-                        step_index=step.step_index,
-                        compact_state=rendered.text,
-                        action_json=action.model_dump_json(),
-                        verify_passed=last_verify.passed,
-                        verify_reason=last_verify.reason,
-                        gate_id=gate_id,
-                    )
+            if outcome.status == "HALTED":
+                return self._halt_and_report(
+                    run_id=run_id,
+                    plan=plan,
+                    completed=completed,
+                    failed_count=failed_count,
+                    last_verified=last_verified,
+                    trajectory_count=trajectory_count,
+                    t0=t0,
+                )
+            if outcome.status == "ABORTED":
+                return self._finish(
+                    run_id=run_id,
+                    plan=plan,
+                    status="ABORTED",
+                    completed=completed,
+                    failed_count=failed_count,
+                    last_verified=last_verified,
+                    trajectory_count=trajectory_count,
+                    summary=outcome.error or f"Operator aborted gate {outcome.gate_id}.",
+                    t0=t0,
                 )
             trajectory_count += 1
-
-            if not step_ok:
+            if outcome.status != "VERIFIED":
                 failed_count += 1
+                reason = (
+                    outcome.verify.reason
+                    if outcome.verify is not None
+                    else (outcome.error or "verification failed")
+                )
                 return self._finish(
                     run_id=run_id,
                     plan=plan,
@@ -628,23 +571,11 @@ class KernelLoop:
                     failed_count=failed_count,
                     last_verified=last_verified,
                     trajectory_count=trajectory_count,
-                    summary=f"Step {step.step_index} failed verification: {last_verify.reason}",
+                    summary=f"Step {step.step_index} failed verification: {reason}",
                     t0=t0,
                 )
-
             completed.append(step.step_index)
             last_verified = step.step_index
-            self._checkpoints.save(
-                run_id=run_id,
-                last_verified_step_index=last_verified,
-                completed_steps=tuple(completed),
-                state="VERIFYING",
-                reason=f"step {step.step_index} verified",
-            )
-            self._emit("step_verified", {"run_id": run_id, "step_index": step.step_index})
-
-            if step != plan.steps[-1]:
-                self.machine.transition("EXECUTING")
 
         return self._finish(
             run_id=run_id,
@@ -656,4 +587,255 @@ class KernelLoop:
             trajectory_count=trajectory_count,
             summary=f"Completed {len(completed)}/{len(plan.steps)} verified steps.",
             t0=t0,
+        )
+
+    async def execute_step(
+        self,
+        *,
+        run_id: str,
+        step_index: int,
+        description: str,
+        compact_state: str,
+        action: Action | None,
+        intended_action_json: str,
+        act_fn: Callable[[Action | None], Awaitable[ResultEnvelope]],
+        expect: Postcondition | None = None,
+        irreversible: bool = False,
+        gate_kind: GateKind | None = None,
+        gate_reason_override: str | None = None,
+        max_retries: int = 2,
+        prior_completed: tuple[int, ...] = (),
+        pre_verify: StepPreVerifyFn | None = None,
+        verify_fallback: StepVerifyFn | None = None,
+        escalate_fn: StepEscalateFn | None = None,
+        replan_fn: StepReplanFn | None = None,
+        validate_gate_edit: StepGateEditValidator | None = None,
+        is_gui_or_fs: bool = True,
+        on_after_attempt: Callable[[Action | None, ResultEnvelope], None] | None = None,
+    ) -> StepOutcome:
+        """Execute one step via the canonical gate -> VER-03 ladder -> audit/traj/ckpt path."""
+        if self._kill.is_triggered():
+            reason = self._kill.info.reason if self._kill.info is not None else "halted"
+            return StepOutcome(status="HALTED", action=action, error=reason)
+
+        needs_unverified_gate = (
+            self._require_postcondition
+            and is_gui_or_fs
+            and requires_unverifiable_confirmation(expect, irreversible=irreversible)
+        )
+        gate_id: str | None = None
+        if irreversible or gate_kind is not None or needs_unverified_gate:
+            eff_kind: GateKind = gate_kind or "G1"
+            eff_reason = gate_reason_override or (
+                "Unverifiable action requires ask_user confirmation (FR-VER-04)"
+                if needs_unverified_gate and not irreversible and gate_kind is None
+                else "Required safety gate before step execution"
+            )
+            gate_id = f"{run_id}-s{step_index}-{eff_kind}"
+            shot_path = (
+                await self._screenshot_on_gate(run_id, step_index, eff_kind)
+                if self._screenshot_on_gate is not None
+                else None
+            )
+            self.machine.transition("GATE_WAIT")
+            self._gates.open_gate(
+                GateRequest(
+                    gate_id=gate_id,
+                    run_id=run_id,
+                    step_index=step_index,
+                    kind=eff_kind,
+                    evidence=EvidencePack(
+                        compact_state=compact_state,
+                        intended_action=intended_action_json,
+                        screenshot_path=shot_path,
+                        diff_summary=description,
+                        reason=eff_reason,
+                    ),
+                )
+            )
+            self._emit("gate_wait", {"run_id": run_id, "gate_id": gate_id, "kind": eff_kind})
+            decision = await self._gates.wait_for_decision(gate_id)
+            if decision.outcome == "abort":
+                return StepOutcome(
+                    status="ABORTED",
+                    action=action,
+                    gate_id=gate_id,
+                    error=f"Operator aborted gate {gate_id}.",
+                )
+            if self._kill.is_triggered():
+                reason = self._kill.info.reason if self._kill.info is not None else "halted"
+                return StepOutcome(status="HALTED", action=action, gate_id=gate_id, error=reason)
+            self.machine.transition("EXECUTING")
+            if decision.outcome == "edit" and decision.edited_action is not None:
+                if not is_gui_or_fs:
+                    return StepOutcome(
+                        status="FAILED",
+                        action=action,
+                        gate_id=gate_id,
+                        error=(
+                            f"Gate {gate_id} returned edit for non-GUI step; "
+                            "refusing to run unedited action."
+                        ),
+                    )
+                edited_obj = parse_action(decision.edited_action)
+                if validate_gate_edit is not None:
+                    edit_err = validate_gate_edit(edited_obj)
+                    if edit_err is not None:
+                        return StepOutcome(
+                            status="FAILED",
+                            action=action,
+                            gate_id=gate_id,
+                            error=edit_err,
+                        )
+                original_json = intended_action_json
+                action = edited_obj
+                intended_action_json = action.model_dump_json()
+                self._emit(
+                    "gate_edited",
+                    {
+                        "run_id": run_id,
+                        "gate_id": gate_id,
+                        "original_action": original_json,
+                        "edited_action": intended_action_json,
+                    },
+                )
+
+        # Never auto-re-actuate irreversible actions without fresh human approval (INV-1).
+        effective_retries = 0 if irreversible else max_retries
+        halted_during_step = False
+        last_result = ResultEnvelope(
+            action_id=f"{run_id}-s{step_index}",
+            verb=action.verb if action is not None else "tool",
+            success=False,
+            error="not executed",
+            latency_ms=0.0,
+        )
+        last_verify = VerificationResult(
+            passed=False,
+            kind=expect.kind if expect is not None else "none",
+            reason="not evaluated",
+        )
+
+        async def _attempt(attempt_idx: int) -> VerificationResult:
+            nonlocal halted_during_step, last_result, last_verify
+            if self._kill.is_triggered():
+                halted_during_step = True
+                return VerificationResult(passed=True, kind="halted", reason="kill switch")
+            if attempt_idx > 0 and self.machine.state == "VERIFYING":
+                self.machine.transition("EXECUTING")
+            res = await act_fn(action)
+            last_result = res
+            if on_after_attempt is not None:
+                on_after_attempt(action, res)
+            self.machine.transition("VERIFYING")
+            if not res.success:
+                ver = VerificationResult(
+                    passed=False,
+                    kind="action_result",
+                    reason=res.error or "action failed",
+                )
+            elif pre_verify is not None and (pre_res := pre_verify(action, res)) is not None:
+                ver = pre_res
+            elif expect is not None:
+                ver = await poll_postcondition(
+                    expect,
+                    self._probe,
+                    poll_interval_s=self._poll_interval_s,
+                    timeout_s=self._poll_timeout_s,
+                )
+            elif verify_fallback is not None:
+                ver = verify_fallback(action, res)
+            else:
+                ver = VerificationResult(
+                    passed=True,
+                    kind="none",
+                    reason="no postcondition specified",
+                )
+            last_verify = ver
+            return ver
+
+        ladder_out = await run_failure_ladder(
+            _attempt,
+            max_retries=effective_retries,
+            backoff_base_s=self._backoff_base_s,
+            escalate_fn=escalate_fn,
+            replan_fn=replan_fn,
+        )
+        if halted_during_step:
+            reason = self._kill.info.reason if self._kill.info is not None else "halted"
+            return StepOutcome(status="HALTED", action=action, gate_id=gate_id, error=reason)
+
+        for hop in ladder_out.hops:
+            self._emit(
+                "ladder_hop",
+                {
+                    "run_id": run_id,
+                    "step_index": step_index,
+                    "stage": hop.stage,
+                    "attempt": hop.attempt,
+                    "backoff_s": hop.backoff_s,
+                    "detail": hop.detail,
+                },
+            )
+        last_verify = ladder_out.last_result
+
+        self._audit.append_step(
+            run_id=run_id,
+            step_index=step_index,
+            compact_state=compact_state,
+            action_json=intended_action_json,
+            result_json=last_result.model_dump_json(),
+            verify_json=last_verify.model_dump_json(),
+            irreversible=irreversible,
+            gate_id=gate_id,
+        )
+        if self._on_trajectory is not None:
+            self._on_trajectory(
+                TrajectoryEntry(
+                    run_id=run_id,
+                    step_index=step_index,
+                    compact_state=compact_state,
+                    action_json=intended_action_json,
+                    verify_passed=last_verify.passed,
+                    verify_reason=last_verify.reason,
+                    gate_id=gate_id,
+                )
+            )
+
+        if ladder_out.final_stage == "replan":
+            return StepOutcome(
+                status="REPLAN",
+                action=action,
+                result=last_result,
+                verify=last_verify,
+                gate_id=gate_id,
+                hops=ladder_out.hops,
+                error=last_verify.reason,
+            )
+        if not ladder_out.passed:
+            return StepOutcome(
+                status="FAILED",
+                action=action,
+                result=last_result,
+                verify=last_verify,
+                gate_id=gate_id,
+                hops=ladder_out.hops,
+                error=last_verify.reason,
+            )
+
+        self._checkpoints.save(
+            run_id=run_id,
+            last_verified_step_index=step_index,
+            completed_steps=(*prior_completed, step_index),
+            state="VERIFYING",
+            reason=f"step {step_index} verified",
+        )
+        self._emit("step_verified", {"run_id": run_id, "step_index": step_index})
+        return StepOutcome(
+            status="VERIFIED",
+            action=action,
+            result=last_result,
+            verify=last_verify,
+            gate_id=gate_id,
+            hops=ladder_out.hops,
         )
