@@ -32,19 +32,7 @@ from merlin.core import PlaybookStore, PlaybookV1, TrajectoryStore, distill_traj
 from merlin.core.audit import AuditStore
 from merlin.core.dsl import TypeAction, parse_action
 from merlin.core.dsl.interpolate import InterpolationError
-from merlin.core.gates import GateQueue
-
-GATE_SHUTDOWN_TIMEOUT_S = 0.5
-
-
-async def _stop_gate_loop(
-    stop_gate: asyncio.Event,
-    gate_task: asyncio.Task[None],
-) -> None:
-    stop_gate.set()
-    done, _pending = await asyncio.wait({gate_task}, timeout=GATE_SHUTDOWN_TIMEOUT_S)
-    if not done:
-        gate_task.cancel()
+from merlin.core.gates import GateQueue, build_g3_request
 from merlin.core.kill_switch import KillSwitch
 from merlin.core.loop import CheckpointStore, KernelLoop, RunPlan, RunReport
 from merlin.core.planning import (
@@ -55,7 +43,7 @@ from merlin.core.planning import (
     load_tool_registry,
     plan_task,
 )
-from merlin.core.planning.planner import clarify_if_ambiguous
+from merlin.core.planning.validator import ClarifyPlan
 from merlin.core.playbook import PlaybookError
 from merlin.core.replay import ReplayExecutor, ReplayReport
 from merlin.evals.live_adapter import build_live_runtime
@@ -68,6 +56,17 @@ from merlin.runtime import (
 )
 
 DEFAULT_DB_PATH = Path("merlin_local.db")
+GATE_SHUTDOWN_TIMEOUT_S = 0.5
+
+
+async def _stop_gate_loop(
+    stop_gate: asyncio.Event,
+    gate_task: asyncio.Task[None],
+) -> None:
+    stop_gate.set()
+    done, _pending = await asyncio.wait({gate_task}, timeout=GATE_SHUTDOWN_TIMEOUT_S)
+    if not done:
+        gate_task.cancel()
 
 KernelFactory = Callable[
     [AuditStore, GateQueue, CheckpointStore, KillSwitch, CliProgressRenderer],
@@ -290,9 +289,6 @@ async def run_live_task(
     )
     runtime: MultiBodyRuntime | None = None
     try:
-        from merlin.core.gates import build_g3_request
-        from merlin.core.planning.validator import ClarifyPlan
-
         renderer.render_task_header(task_text)
         try:
             first_plan = await plan_task(

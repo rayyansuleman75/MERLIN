@@ -756,7 +756,9 @@ async def test_live_dag_batches_fields_strips_ai_steering_and_replans_mismatch(
     m_small = DeterministicMockProvider(
         [
             MockStep(content=json.dumps({"verb": "fail", "reason": "MISMATCH: combobox present"})),
-            MockStep(content=json.dumps({"verb": "ask_user", "question": "Proceed?", "options": []})),
+            MockStep(
+                content=json.dumps({"verb": "ask_user", "question": "Proceed?", "options": []})
+            ),
             MockStep(content=json.dumps({"verb": "done", "summary": "skipped per operator"})),
             MockStep(content=json.dumps({"verb": "click", "n": 5})),
         ],
