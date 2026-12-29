@@ -67,6 +67,10 @@ Rules:
     data or dummy credentials in `args`. Pass an empty string (`""`) for the omitted `text`
     or `option` parameter and clearly describe the target field in `description`; runtime
     will prompt the operator via `ask_user` (G3) during execution.
+12. For interactive GUI tool steps, describe each target by its semantic purpose, NEVER by
+    guessed ordinal position (first/second/nth input). Do not emit typing steps for
+    background facts lacking a matching field — runtime keeps the original task intact for
+    live matching.
 
 TOOL REGISTRY:
 {registry_json}
@@ -142,6 +146,8 @@ async def plan_task(
     )
     envelope, _ = await chat_structured(router, req, PlannerEnvelope)
     plan_or_block = envelope.to_plan(fallback_task=task_text)
+    if isinstance(plan_or_block, DagPlan):
+        plan_or_block = plan_or_block.model_copy(update={"task": task_text})
     errors = _check_plan_or_block(plan_or_block, registry, known_params=known_params)
     if not errors:
         return plan_or_block
@@ -162,6 +168,8 @@ async def plan_task(
     )
     repaired_env, _ = await chat_structured(router, repair_req, PlannerEnvelope)
     repaired = repaired_env.to_plan(fallback_task=task_text)
+    if isinstance(repaired, DagPlan):
+        repaired = repaired.model_copy(update={"task": task_text})
     second_errors = _check_plan_or_block(repaired, registry, known_params=known_params)
     if second_errors:
         raise PlanValidationError(tuple(second_errors))

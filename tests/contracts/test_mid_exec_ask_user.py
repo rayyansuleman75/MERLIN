@@ -137,6 +137,24 @@ def test_gates_prompt_g3_freetext_options_clarify_and_inv4() -> None:
 
     assert prompt_gate_decision_sync(free_req, stream=io.StringIO(), input_fn=_eof) is None
 
+    # SEC-1: sensitive G3 rejects /ai, /edit, and /prev and re-prompts cleanly
+    sens_req = build_g3_request(
+        gate_id="g3-sens",
+        run_id="r1",
+        step_index=2,
+        intended_action='{"verb":"ask_user","question":"Password?"}',
+        question="Enter password",
+        sensitive=True,
+    )
+    sens_out = io.StringIO()
+    sens_inputs = iter(["/ai guess", "/edit", "/prev", "Secret!99"])
+    sens_dec = prompt_gate_decision_sync(
+        sens_req, stream=sens_out, input_fn=lambda _p: next(sens_inputs)
+    )
+    assert sens_dec is not None
+    assert sens_dec.note == "Secret!99"
+    assert "SEC-1" in sens_out.getvalue()
+
 
 async def test_kernel_loop_executes_ask_user_natively_and_masks_secrets(
     tmp_path: Path,
@@ -293,8 +311,11 @@ async def test_execute_live_dag_presubmit_guard_shifts_ids_and_masks_password(
     submit_clicks = 0
     shifted = False
 
-    # Note: runtime.decide stays unmodified so decide_with_target() runs via mock router.
-    router = _make_mock_router(tmp_path, [json.dumps({"verb": "click", "n": 4})])
+    # Note: runtime.decide stays unmodified; mock click + 2 extract nulls (pw skipped per SEC-1).
+    router = _make_mock_router(
+        tmp_path,
+        [json.dumps({"verb": "click", "n": 4}), '{"value": null}', '{"value": null}'],
+    )
     runtime = MultiBodyRuntime(router=router)
 
     async def _fake_perceive() -> CompactPageState:
@@ -472,7 +493,10 @@ async def test_execute_live_dag_presubmit_abort_blocks_submit(tmp_path: Path) ->
     reg = load_tool_registry()
     submit_clicks = 0
 
-    router = _make_mock_router(tmp_path, [json.dumps({"verb": "click", "n": 2})])
+    router = _make_mock_router(
+        tmp_path,
+        [json.dumps({"verb": "click", "n": 2}), '{"value": null}'],
+    )
     runtime = MultiBodyRuntime(router=router)
 
     async def _fake_perceive() -> CompactPageState:
@@ -551,3 +575,41 @@ async def test_clarify_if_ambiguous_unaffected(tmp_path: Path) -> None:
     await t
     assert ok is True
     assert ans == "last 7 days"
+
+
+def test_draft_session_tracks_full_values_and_undo_history(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_DraftSession keeps full >120-char fields, bounds chat_turns, undoes, & opens editor."""
+    import subprocess
+
+    import merlin.runtime as rt
+
+    session = rt._DraftSession(task_text="Apply remote", max_history_turns=2)
+    long_exp = "Built distributed Python and Playwright automation tools " * 4
+    assert len(long_exp) > 120
+    session.record_accepted("Experience Summary:", long_exp)
+    assert long_exp in session.format_accepted_fields()
+
+    session.push_draft("Profile:", "draft 1", "Draft one text")
+    session.push_draft("Profile:", "draft 2", "Draft two text")
+    session.push_draft("Profile:", "draft 3", "Draft three text")
+    assert session.can_undo("Profile:") is True
+    assert session.pop_previous_draft("Profile:") == "Draft two text"
+    assert session.pop_previous_draft("Profile:") == "Draft one text"
+    assert session.pop_previous_draft("Profile:") is None
+    assert "Turn 1" in session.format_chat_history()
+    assert len(session.chat_turns) == 2
+
+    launched: list[list[str]] = []
+
+    def _fake_run(cmd: list[str], *, check: bool) -> None:
+        assert check is True
+        launched.append(cmd)
+        Path(cmd[-1]).write_text("Edited in notepad", encoding="utf-8")
+
+    monkeypatch.setenv("EDITOR", "notepad")
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+    edited = rt._edit_text_in_external_editor_sync("Initial")
+    assert edited == "Edited in notepad"
+    assert launched and launched[0][0] == "notepad"
