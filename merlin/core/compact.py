@@ -13,9 +13,18 @@ PerceptionMode = Literal["dom", "uia", "ocr", "vision"]
 DEFAULT_MAX_TOKENS = 6000
 MAX_RENDERED_VALUE_CHARS = 120
 MAX_RENDERED_LABEL_CHARS = 120
+MAX_RENDERED_CTX_CHARS = 80
 
 _TOKEN_CHUNK_RE = re.compile(r"[A-Za-z0-9_]+|\w+|[^\s\w]+")
+_HINT_TOKEN_RE = re.compile(r"[a-z0-9]+", re.IGNORECASE)
 _ACTION_STATE_ROLES: frozenset[str] = frozenset({"button", "link", "hyperlink", "menuitem"})
+_REGION_PRIORITY: dict[str, int] = {
+    "dialog": 0,
+    "search": 1,
+    "main": 1,
+    "other": 2,
+    "chrome": 3,
+}
 
 
 def count_tokens(text: str) -> int:
@@ -125,6 +134,15 @@ def render_element_line(index: int, elem: ElementRecord) -> str:
     if elem.expanded is not None:
         parts.append("expanded" if elem.expanded else "collapsed")
 
+    if elem.attributes.get("selected") == "true":
+        parts.append("selected")
+
+    if elem.attributes.get("pressed") == "true":
+        parts.append("pressed")
+
+    if elem.attributes.get("invalid") == "true":
+        parts.append("invalid")
+
     if elem.required:
         parts.append("required")
 
@@ -139,6 +157,11 @@ def render_element_line(index: int, elem: ElementRecord) -> str:
         and elem.expanded is None
     ):
         parts.append("enabled")
+
+    ctx = elem.attributes.get("ctx", "")
+    if ctx:
+        clean_ctx = _clean_single_line(ctx, max_chars=MAX_RENDERED_CTX_CHARS)
+        parts.append(f'in="{clean_ctx}"')
 
     return " ".join(parts)
 
@@ -170,6 +193,7 @@ def render_compact_state(
     *,
     max_tokens: int = DEFAULT_MAX_TOKENS,
     stable_sort: bool = False,
+    query_hint: str = "",
 ) -> RenderedCompactState:
     """Render compact state with interactive-first truncation and preserved window metadata."""
     if max_tokens <= 0:
@@ -179,11 +203,19 @@ def render_compact_state(
     meta_lines = render_window_metadata_lines(state)
 
     indexed = list(enumerate(state.elements))
+    hint_tokens: set[str] = set()
+    has_regions = False
     if stable_sort:
         ordered = [elem for _, elem in sorted(indexed, key=_sort_key)]
     else:
         interactive_elems = [e for e in state.elements if e.interactive]
         passive_elems = [e for e in state.elements if not e.interactive]
+        hint_tokens = {
+            t.lower()
+            for t in _HINT_TOKEN_RE.findall(query_hint)
+            if len(t) >= 3 or t.isdigit()
+        }
+        has_regions = any("region" in e.attributes for e in interactive_elems)
         ordered = [*interactive_elems, *passive_elems]
 
     element_lines: list[str] = []
@@ -204,11 +236,48 @@ def render_compact_state(
         meta_lines = trimmed_meta
         meta_tokens = used_meta
 
+    seen_links: set[tuple[str, str]] = set()
+    deduped_count = 0
+    # Reorder by dialog / query_hint / region ONLY when the page actually overflows max_tokens,
+    # keeping small forms and dialogs in natural top-to-bottom DOM order.
+    if not stable_sort and (hint_tokens or has_regions):
+        est_total = header_tokens + meta_tokens
+        for est_idx, est_elem in enumerate(ordered, start=1):
+            est_total += count_tokens(render_element_line(est_idx, est_elem))
+            if est_total > max_tokens:
+                break
+        if est_total > max_tokens:
+            def _priority_key(e: ElementRecord) -> tuple[int, int, int]:
+                reg = e.attributes.get("region", "other")
+                reg_prio = _REGION_PRIORITY.get(reg, 2)
+                if not hint_tokens:
+                    return (0 if reg == "dialog" else 1, 0, reg_prio)
+                hay = f"{e.label} {e.attributes.get('ctx', '')}".lower()
+                hits = len(hint_tokens & set(_HINT_TOKEN_RE.findall(hay)))
+                return (0 if reg == "dialog" else 1, -hits, reg_prio)
+
+            interactive_elems.sort(key=_priority_key)
+            ordered = [*interactive_elems, *passive_elems]
+
     running_tokens = header_tokens + meta_tokens
-    for elem_idx, elem in enumerate(ordered, start=1):
+    for elem in ordered:
+        # Collapse duplicate image+title product links sharing exact (label, href).
+        if (
+            elem.role == "link"
+            and elem.value
+            and elem.label.strip()
+            and elem.attributes.get("region") != "chrome"
+        ):
+            link_key = (elem.label.strip().lower(), elem.value.strip())
+            if link_key in seen_links:
+                deduped_count += 1
+                continue
+            seen_links.add(link_key)
+        elem_idx = len(element_lines) + 1
         line = render_element_line(elem_idx, elem)
         line_tokens = count_tokens(line)
-        marker = f"[truncated {len(ordered) - len(element_lines)} elements]"
+        remaining = len(ordered) - len(element_lines) - deduped_count
+        marker = f"[truncated {remaining} elements]"
         marker_tokens = count_tokens(marker)
         if running_tokens + line_tokens + marker_tokens <= max_tokens:
             element_lines.append(line)
@@ -220,7 +289,7 @@ def render_compact_state(
 
     final_lines = [header_line, *element_lines]
     if truncated:
-        dropped = len(ordered) - len(element_lines)
+        dropped = len(ordered) - len(element_lines) - deduped_count
         final_lines.append(f"[truncated {dropped} elements]")
     final_lines.extend(meta_lines)
 

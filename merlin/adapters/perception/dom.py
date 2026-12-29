@@ -51,13 +51,19 @@ _JS_WALKER_SCRIPT = """
   }
   clearStamps(document);
 
+  function isCustomReadonlyCombo(el) {
+    if (!el || el.tagName !== 'INPUT' || !el.readOnly) return false;
+    const roleAttr = (el.getAttribute('role') || '').toLowerCase();
+    return roleAttr === 'combobox' || el.getAttribute('aria-haspopup') === 'listbox';
+  }
+
   function shouldPruneSubtree(el, style) {
     if (!el || el.nodeType !== Node.ELEMENT_NODE) return true;
     if (style.display === 'none') return true;
     const inputType = (el.getAttribute('type') || '').toLowerCase();
     const isStyledToggle =
       el.tagName === 'INPUT' && (inputType === 'checkbox' || inputType === 'radio');
-    return style.opacity === '0' && !isStyledToggle;
+    return style.opacity === '0' && !isStyledToggle && !isCustomReadonlyCombo(el);
   }
 
   function isElementRenderable(el, style) {
@@ -129,11 +135,140 @@ _JS_WALKER_SCRIPT = """
       if (btnVal) return btnVal;
     }
 
-    if (['BUTTON', 'A', 'SUMMARY'].includes(el.tagName)) {
+    const roleAttr = (el.getAttribute('role') || '').toLowerCase();
+    const textRoles = [
+      'button', 'link', 'tab', 'menuitem', 'menuitemcheckbox', 'menuitemradio',
+      'option', 'radio', 'checkbox', 'switch', 'combobox', 'listbox'
+    ];
+    if (['BUTTON', 'A', 'SUMMARY'].includes(el.tagName) || textRoles.includes(roleAttr)) {
       const text = readableText(el);
-      if (text) return text;
+      if (text) {
+        return ['combobox', 'listbox'].includes(roleAttr) ? text.slice(0, 120) : text;
+      }
     }
 
+    if (isCustomReadonlyCombo(el)) {
+      let best = '';
+      let cur = el.parentElement;
+      for (let d = 0; d < 6 && cur; d++, cur = cur.parentElement) {
+        const cTag = (cur.tagName || '').toUpperCase();
+        if (['BODY', 'MAIN', 'FORM', 'TABLE', 'UL', 'OL'].includes(cTag)) break;
+        const ctrls = cur.querySelectorAll
+          ? cur.querySelectorAll(
+              'input, select, textarea, button, a[href], [role="combobox"]'
+            ).length
+          : 0;
+        if (ctrls > 1) break;
+        const t = ((typeof cur.innerText === 'string' ? cur.innerText : cur.textContent) || '')
+          .replace(/\\s+/g, ' ').trim();
+        if (t && t.length <= 60) best = t;
+      }
+      if (best) return best;
+    }
+
+    const img = el.querySelector && el.querySelector('img[alt]');
+    if (img) {
+      const alt = (img.getAttribute('alt') || '').trim();
+      if (alt) return alt;
+    }
+
+    return '';
+  }
+
+  const _PRICE_OR_STOCK_RE =
+    /(?:(?:Rs\.?|PKR|USD|EUR|GBP|\$|€|£)\s*[\d,]+(?:\.\d{1,2})?|\bout of stock\b|\bin stock\b)/i;
+
+  function classifyRegion(el, tag, type) {
+    if (el.closest && el.closest('dialog[open], [role="dialog"], [aria-modal="true"]')) {
+      return 'dialog';
+    }
+    if (type === 'search' || (el.closest && el.closest('[role="search"], form[role="search"]'))) {
+      return 'search';
+    }
+    const ph = (el.getAttribute && (el.getAttribute('placeholder') || '')) || '';
+    if (tag === 'INPUT' && /\bsearch\b/i.test(ph)) {
+      return 'search';
+    }
+    const form = el.closest && el.closest('form');
+    const roleAttr = (el.getAttribute && (el.getAttribute('role') || '').toLowerCase()) || '';
+    if (
+      form
+      && form.querySelector(
+        'input[type="search"], input[name*="search" i], input[name="q" i], '
+        + 'input[placeholder*="search" i]'
+      )
+    ) {
+      const isDirectSearchCtrl =
+        ['INPUT', 'TEXTAREA', 'SELECT', 'BUTTON'].includes(tag) || roleAttr === 'button';
+      const isLoneSearchLink =
+        tag === 'A'
+        && el.parentElement
+        && el.parentElement.querySelectorAll('a[href]').length <= 1;
+      if (isDirectSearchCtrl || isLoneSearchLink) {
+        return 'search';
+      }
+    }
+    const insideMain = Boolean(el.closest && el.closest('main, article, [role="main"]'));
+    if (el.closest && el.closest('header, footer, aside, [role="banner"], [role="contentinfo"]')) {
+      return 'chrome';
+    }
+    if (!insideMain && el.closest && el.closest('nav, [role="navigation"]')) {
+      return 'chrome';
+    }
+    if (insideMain) {
+      return 'main';
+    }
+    return 'other';
+  }
+
+  function getContext(el, label, region) {
+    if (region === 'chrome' || !el.closest) return '';
+    const dlg = el.closest('dialog[open], [role="dialog"], [aria-modal="true"]');
+    if (dlg) {
+      const dlgLbl = (dlg.getAttribute('aria-label') || '').trim();
+      if (dlgLbl && dlgLbl.toLowerCase() !== label.toLowerCase()) return dlgLbl.slice(0, 80);
+      const h = dlg.querySelector('h1, h2, h3, h4, [role="heading"]');
+      const ht = h ? (h.textContent || '').replace(/\s+/g, ' ').trim() : '';
+      if (ht && ht.toLowerCase() !== label.toLowerCase()) return ht.slice(0, 80);
+    }
+    const fs = el.closest('fieldset');
+    if (fs) {
+      const lg = fs.querySelector('legend');
+      const lt = lg ? (lg.textContent || '').replace(/\s+/g, ' ').trim() : '';
+      if (lt && lt.toLowerCase() !== label.toLowerCase()) return lt.slice(0, 80);
+    }
+    let cur = el.parentElement;
+    for (let depth = 0; depth < 6 && cur; depth++, cur = cur.parentElement) {
+      const cTag = (cur.tagName || '').toUpperCase();
+      if (cTag === 'BODY' || cTag === 'MAIN' || cTag === 'FORM') break;
+      const cRole = (cur.getAttribute('role') || '').toLowerCase();
+      const isItem = ['ARTICLE', 'LI', 'TR'].includes(cTag) || cRole === 'listitem';
+      const ctrlCount = cur.querySelectorAll
+        ? cur.querySelectorAll('a[href], button, [role="button"], input, select').length
+        : 0;
+      if (ctrlCount > 8) break;
+      if (!isItem && !cur.querySelector) continue;
+      const heading = cur.querySelector('h1, h2, h3, h4, h5, [role="heading"]');
+      const hText = heading ? (heading.textContent || '').replace(/\\s+/g, ' ').trim() : '';
+      const partsTxt = [];
+      const tw = document.createTreeWalker(cur, NodeFilter.SHOW_TEXT);
+      let tn;
+      while ((tn = tw.nextNode())) {
+        const pt = tn.parentElement ? tn.parentElement.tagName : '';
+        if (pt === 'SCRIPT' || pt === 'STYLE') continue;
+        const tv = (tn.nodeValue || '').trim();
+        if (tv) partsTxt.push(tv);
+      }
+      const rawText = partsTxt.join(' ').replace(/\\s+/g, ' ').trim();
+      const priceMatch = rawText.match(_PRICE_OR_STOCK_RE);
+      const parts = [];
+      if (hText && hText.toLowerCase() !== label.toLowerCase()) parts.push(hText.slice(0, 52));
+      if (priceMatch && (!hText || !hText.includes(priceMatch[0]))) parts.push(priceMatch[0]);
+      if (parts.length > 0) return parts.join(' | ').slice(0, 80);
+      if (isItem && rawText && rawText.length <= 120) {
+        if (rawText.toLowerCase() !== label.toLowerCase()) return rawText.slice(0, 80);
+      }
+    }
     return '';
   }
 
@@ -155,10 +290,19 @@ _JS_WALKER_SCRIPT = """
     let checked = null;
     let expanded = null;
 
-    if (canEmit) {
+    let extraSelected = null;
+    let extraPressed = null;
+
+    if (canEmit && tag !== 'OPTION') {
       const isBtn = tag === 'BUTTON' || tag === 'SUMMARY' || roleAttr === 'button';
+      const isCustomCombo =
+        isCustomReadonlyCombo(el)
+        || (
+          !['SELECT', 'INPUT', 'TEXTAREA'].includes(tag)
+          && ['combobox', 'listbox'].includes(roleAttr)
+        );
       const isInputBtn = tag === 'INPUT' && ['button', 'submit', 'reset'].includes(type);
-      if (isBtn || isInputBtn) {
+      if (isBtn || isInputBtn || isCustomCombo) {
         role = 'button';
         interactive = true;
         if (tag === 'SUMMARY') {
@@ -167,10 +311,17 @@ _JS_WALKER_SCRIPT = """
         } else if (el.hasAttribute('aria-expanded')) {
           expanded = el.getAttribute('aria-expanded') === 'true';
         }
+        if (el.hasAttribute('aria-pressed')) {
+          extraPressed = el.getAttribute('aria-pressed') === 'true' ? 'true' : 'false';
+        }
       } else if (tag === 'A' && el.hasAttribute('href')) {
         role = 'link';
         interactive = true;
         value = el.getAttribute('href');
+      } else if (roleAttr === 'link' && tag !== 'A') {
+        role = 'link';
+        interactive = true;
+        value = el.getAttribute('href') || null;
       } else if (tag === 'INPUT') {
         if (type === 'password') {
           role = 'input';
@@ -193,12 +344,44 @@ _JS_WALKER_SCRIPT = """
       } else if (tag === 'SELECT') {
         role = 'select';
         interactive = true;
-        const isReqSelect = el.hasAttribute('required');
+        const isReqSelect =
+          el.hasAttribute('required') || el.getAttribute('aria-required') === 'true';
         options = Array.from(el.options)
           .filter(o => !o.disabled && !(isReqSelect && (o.value || '').trim() === ''))
           .map(o => o.text.trim() || o.value.trim())
           .filter(Boolean);
-        value = el.value || '';
+        const selOpt = el.selectedIndex >= 0 ? el.options[el.selectedIndex] : null;
+        if (!selOpt || selOpt.disabled || (isReqSelect && (selOpt.value || '').trim() === '')) {
+          value = '';
+        } else {
+          value = (selOpt.text || selOpt.value || '').trim();
+        }
+      } else if (['checkbox', 'switch', 'menuitemcheckbox'].includes(roleAttr)) {
+        role = 'checkbox';
+        interactive = true;
+        const ac = el.getAttribute('aria-checked');
+        checked = ac === 'true' ? true : (ac === 'false' ? false : null);
+      } else if (['radio', 'menuitemradio'].includes(roleAttr)) {
+        role = 'radio';
+        interactive = true;
+        const ac = el.getAttribute('aria-checked');
+        checked = ac === 'true' ? true : (ac === 'false' ? false : null);
+      } else if (['option', 'tab', 'menuitem'].includes(roleAttr)) {
+        role = 'menuitem';
+        interactive = true;
+        if (el.hasAttribute('aria-selected')) {
+          extraSelected = el.getAttribute('aria-selected') === 'true' ? 'true' : 'false';
+        }
+        if (el.hasAttribute('aria-expanded')) {
+          expanded = el.getAttribute('aria-expanded') === 'true';
+        }
+      } else if (
+        el.isContentEditable
+        && (!el.parentElement || !el.parentElement.isContentEditable)
+      ) {
+        role = 'input';
+        interactive = true;
+        value = (el.innerText || '').trim();
       }
     }
 
@@ -217,18 +400,29 @@ _JS_WALKER_SCRIPT = """
       const btnAttrType = (tag === 'BUTTON' && el.form && !el.hasAttribute('type'))
         ? 'submit'
         : type;
+      const label = getLabel(el);
+      const region = classifyRegion(el, tag, type);
+      const ctx = getContext(el, label, region);
       const attrs = {};
       if (btnAttrType) attrs.type = btnAttrType;
       if (el.readOnly) attrs.readonly = 'true';
+      if (roleAttr && ['combobox', 'listbox', 'option', 'tab', 'switch'].includes(roleAttr)) {
+        attrs.aria_role = roleAttr;
+      }
+      if (extraSelected !== null) attrs.selected = extraSelected;
+      if (extraPressed !== null) attrs.pressed = extraPressed;
+      if (el.getAttribute('aria-invalid') === 'true') attrs.invalid = 'true';
+      attrs.region = region;
+      if (ctx) attrs.ctx = ctx;
 
       elements.push({
         id: merlinId,
         role: role,
-        label: getLabel(el),
+        label: label,
         value: value,
         options: options,
-        required: el.hasAttribute('required'),
-        enabled: !el.disabled,
+        required: el.hasAttribute('required') || el.getAttribute('aria-required') === 'true',
+        enabled: !el.disabled && el.getAttribute('aria-disabled') !== 'true',
         checked: checked,
         expanded: expanded,
         is_password: isPassword,
@@ -412,17 +606,64 @@ async def extract_dom_elements(page: Page) -> list[ElementRecord]:
     return records
 
 
+_JS_WINDOW_META_SCRIPT = """
+() => {
+  if (!document.body) return [];
+  const out = [];
+  const seen = new Set();
+  const isVisible = (el) => {
+    const st = window.getComputedStyle(el);
+    if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  };
+  let dialogs = 0;
+  document.querySelectorAll('dialog[open], [role="dialog"], [aria-modal="true"]').forEach(el => {
+    if (dialogs >= 2 || !isVisible(el)) return;
+    let t = (el.getAttribute('aria-label') || '').trim();
+    if (!t) {
+      const h = el.querySelector('h1, h2, h3, h4, [role="heading"]');
+      t = h ? (h.textContent || '').replace(/\\s+/g, ' ').trim() : '';
+    }
+    if (t && !seen.has('d:' + t)) {
+      seen.add('d:' + t);
+      out.push(['dialog', t.slice(0, 120)]);
+      dialogs++;
+    }
+  });
+  let alerts = 0;
+  document.querySelectorAll('[role="alert"], [aria-live="assertive"], [aria-live="polite"]')
+    .forEach(el => {
+      if (alerts >= 3 || !isVisible(el)) return;
+      const t = (el.textContent || '').replace(/\\s+/g, ' ').trim();
+      if (t && !seen.has('a:' + t)) {
+        seen.add('a:' + t);
+        out.push(['alert', t.slice(0, 120)]);
+        alerts++;
+      }
+    });
+  return out;
+}
+"""
+
+
 async def observe_web_page(page: Page) -> CompactPageState:
     """Extract page state and return inbound CompactPageState (DOM-05)."""
     title = await page.title()
     url = page.url
     elements = await extract_dom_elements(page)
+    raw_meta: list[Any] = await page.evaluate(_JS_WINDOW_META_SCRIPT)
+    window_meta = tuple(
+        (str(pair[0]), str(pair[1]))
+        for pair in raw_meta
+        if isinstance(pair, list) and len(pair) == 2
+    )
     return CompactPageState(
         title=title,
         url=url,
         mode="dom",
         elements=tuple(elements),
-        window_metadata=(),
+        window_metadata=window_meta,
     )
 
 

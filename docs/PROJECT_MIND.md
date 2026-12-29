@@ -1,3 +1,54 @@
+## HITL & Unseen-Site Reliability Audit (2026-12-29 — Verified Against Code + Live DB Logs)
+
+> **Evidence sources:** Direct source review (`gates.py`, `gates_prompt.py`, `planner.py`, `validator.py`, `runtime.py`, `compact.py`, `dom.py`, `cdp.py`, `loop.py`, `distiller.py`, `playbook.py`, `executors.py`, `test_mid_exec_ask_user.py`) + live runs `artifacts/live_daraz_b550.db` (7 runs) and `artifacts/live_recruit_chat2.db` (`run-b15ece3f3957`).
+> **Severity (Doc 5 §7.3):** `S1` safety/invariant/gate breach · `S2` contract/task-class failure · `S3` degraded UX/metric/hygiene.
+> **Core rule (`INV-5`):** Every fix below is **target-blind** (generic HTML/ARIA/DOM/UX/HITL semantics — zero site-specific branches in `merlin/core/`).
+
+---
+
+### Summary Table (File → Problem → Doc Contract)
+
+| ID | Sev | File(s) & Symbol(s) | Problem | Evidence | Doc / Contract Ref |
+|---|---|---|---|---|---|
+| `HITL-01` | `S2` | `merlin/core/planning/planner.py` (`_AMBIGUITY_RULES`, `clarify_if_ambiguous`) | Only 2 hardcoded regexes (`best/top/latest/newest/oldest/most ...`, `clean up/organize/tidy`) trigger pre-exec `G3` with robotic fixed questions while missing real upfront gaps (e.g., missing size/color/budget on shopping tasks). | Code inspection | `FS-1`, `FR-INT-04`, `FR-INT-05`, `NFR-11` |
+| `HITL-02` | `S2` | `merlin/core/gates.py` (`build_g3_request`, `EvidencePack`), `merlin/core/loop.py` (`execute_step`), `merlin/clients/cli/gates_prompt.py` (`prompt_gate_decision_sync`) | Four distinct UX flows (`clarify_if_ambiguous`, true `G3` target disambiguation, runtime `ask_user`, `/ai` draft confirmation) are overloaded into `kind="G3"` with no prompt-purpose discriminator. `gates_prompt.py` guesses flow from dict keys (`has_paths` / `has_options` / `is_binary` / `not cands`). | Code inspection; `live_recruit_chat2.db` `s10–s21` all emit `G3` | `Doc 1 §6.7–6.8`, `FR-GATE-03`, `Doc 4 §2.3` |
+| `HITL-03` | `S3` | `merlin/clients/cli/gates_prompt.py` (`render_gate_evidence`) | Every prompt (even simple field inputs/clarifications) prints a 64-char `===` banner, `gate_id`, raw JSON `intended_action`, and up to 3,000 tokens of raw `[1]...[N]` compact state above the cursor. | Code inspection | `Doc 4 §2.3`, `NFR-11` (`TAS`) |
+| `HITL-04` | `S2` | `merlin/runtime.py` (`execute_live_dag` pre-submit `while missing:` loop, `_try_infer_required_field_from_task`) | Sequential 1-field-at-a-time ping-pong with hardcoded copy (`"Required field '{lbl}' is empty. Provide a value:"`), re-perceiving and opening a full `G3` wall per field; blank `elem.label` degrades to `"input [3]"`. | `live_recruit_chat2.db` (`run-b15ece3f3957`): 8 `G3` stops + 1 `G1` = **9 gates** for 1 form (`s10, s11, s12, s14, s16, s17, s19, s21, s23`) | `NFR-11` (`TAS`), `Doc 4 §2.3` |
+| `HITL-05` | `S2` | `merlin/runtime.py` (`enters_draft_loop`, `_draft_field_text`, `execute_live_dag` `/ai` branch) | `/ai` is treated as prose copywriting whenever `target_elem is None or role in ("input","textarea")`. When operators use `/ai` to *steer* the agent on an open `ask_user`, it invokes the writing assistant instead of agent replanning/steering. Multi-line drafts on open `ask_user` also get embedded verbatim inside `re_step.description` for `decide()`. | `live_daraz_b550.db` `run-1c5fb73934c5` `s4`–`s5`: operator wrote `'/ai I didnt asked for sort by, dont use it'` → `[AI Note]: Operator instructed not to use price low to high sorting...` | `Doc 4 §2.3`, `FS-1`, `FS-4` |
+| `HITL-06` | `S2` | `merlin/runtime.py` (`decide_with_target` Rule 8, `re_dec` check) | (a) Asks non-programmer operators for internal DOM indices (`n`)! (b) A 2nd `AskUserAction` after an open reply crashes the run (`FAILED: "repeatedly emitted ask_user without acting"`), breaking legitimate multi-turn disambiguation (e.g., out-of-stock → pick alt). (c) Declining a required checkbox/radio immediately aborts the whole run even on ambiguous widgets. | `live_daraz_b550.db` `run-f7a8fb710b37-s4-G3`: `"Please provide the index of the sorting dropdown menu to select 'Price low to high'."` | `Doc 4 §2.3`, `FR-INT-05`, `NFR-11` |
+| `HITL-07` | `S2` | `merlin/adapters/tools/registry.json` *(uninspected)*, `merlin/core/planning/planner.py`, `merlin/runtime.py` (`is_submit_action`, `step_irreversible`) | Read-only catalog search submission (`browser.submit`) triggers a blocking `G1` **irreversible** safety gate, while `press("enter")` / `click` on the same search box runs ungated — inconsistent UX and unnecessary gate fatigue (`G1` must stay strict for state-changing submit/send/delete/pay per `INV-1`). | `live_daraz_b550.db`: `run-380cd6948b91-s2-G1` & `run-a1950f320d83-s2-G1` blocked on `"Submit the search form"` vs. ungated `press("enter")` / `click n=6` | `Doc 1 §6.7` (`G1`), `FR-GATE-01`, `INV-1`, `NFR-11` |
+| `PER-01` | `S2` | `merlin/adapters/perception/dom.py` (`_JS_WALKER_SCRIPT`) | Zero non-interactive context emitted (no product title, price, stock status, `<article>`/card heading, `<fieldset>`/`<legend>`, `role="alert"`/toast, or modal/dialog boundary). Unseen listing pages expose dozens of indistinguishable `"Add to Cart"` / `"Quick View"` controls. | Code inspection | `Doc 1 §6.2`, `FR-PER-01`, `INV-5` |
+| `PER-02` | `S2` | `merlin/adapters/perception/dom.py` (`_JS_WALKER_SCRIPT`) | Only checks `role="button"`; completely misses ARIA interactive widgets (`role="radio"`, `option`, `combobox`, `listbox`, `checkbox`, `switch`, `tab`, `menuitem`, `link`, `contenteditable`). Also misses `aria-required`, `aria-disabled` (out-of-stock looks enabled), `aria-checked`, `aria-selected`, `aria-pressed`, and `img[alt]` labels inside image-only product cards. `<select>` stores raw `el.value` (opaque IDs) and placeholder filtering drops only empty `value=""`. | Code inspection; consistent with Daraz custom sort dropdown being unfindable at `s4` | `FR-PER-01`, `Doc 1 §6.2`, `INV-5` |
+| `PER-03` | `S2` | `merlin/core/compact.py` (`render_compact_state`), `merlin/runtime.py` (`decide_compact_tokens=3000`) | Linear DOM-order truncation (`stable_sort=False`) lets large header/mega-menu nav lists consume the 3,000-token budget and truncate main content, product grids, sort/filter controls, and modals (`<dialog open>` / `role="dialog"` / `aria-modal="true"` not prioritized). | `live_daraz_b550.db`: **every** Daraz interactive step (`s1`–`s4`) is `TRUNC` (`8,396–8,744ch`) | `Doc 1 §6.2`, `FR-PER-05`, `INV-5` |
+| `DEC-01` | `S2` | `merlin/runtime.py` (`decide_with_target`) | `decide()` receives only `step.description` + `rendered.text` — **not** the original `task_text`, prior action history, or inline error/toast feedback from the previous click. | Code inspection; `live_daraz_b550.db` `s3` clicked footer link `n=271` (`/about-us/`) while intending sort/filter | `FS-4`, `FR-VER-03` |
+| `VER-01` | `S1/S2` | `merlin/adapters/action/cdp.py` (`click`), `merlin/runtime.py` (`_verify_live_step`) | `click()` returns only `{clicked_n, url, navigated}` — no element state-flip (`checked`/`selected`/`expanded`/`pressed`), no `role="alert"`/toast, no modal open/close. (a) Any wrong URL change (e.g., `/about-us/`) falsely passes `url_changed`. (b) Non-navigating clicks (checkbox toggle, size pill, Add-to-Cart, filter) silently pass as `unverified_action` when `require_postcondition=False` (or fail valid clicks when `True`). (c) `file://` URLs have empty `netloc`, so `_build_action_for_node()` sets `expect=None` (`unverified_action`). | `live_daraz_b550.db` `s3` (`/about-us/` marked `passed:true, kind:"url_changed"`); `live_recruit_chat2.db` `s0` (`file://` `unverified_action`) & `s22` (required checkbox `unverified_action`) | `Doc 1 §6.5`, `FR-VER-01`, `FR-VER-02`, `FR-VER-04` |
+| `CDP-01` | `S3` | `merlin/adapters/action/cdp.py` (`_track_action_requests`, `_settle_after_enter`, `click`, `select`) | `saw_nav[0]` flips `True` only on `resource_type == "document"` (not `fetch`/`xhr`), so every non-navigating click waits the full `DEFAULT_ENTER_SETTLE_S = 0.2` (200 ms) grace deadline even with zero network traffic — causing `web_lazy p50 = 187.64 ms > 150 ms` (`ADR-043`). Also, pointer-interception fallback covers `<input type="checkbox\|radio">` only, not ARIA toggles, and `select()` matching is case-sensitive. | Code inspection + `ADR-043` (`rply_latency_bench.py`) | `NFR-2`, `AC-7`, `Doc 5 §1.6` |
+| `PLN-01` | `S2` | `merlin/core/planning/planner.py` (Rule 3, Rule 10), `merlin/adapters/tools/executors.py` (`_query_domain_affinity`) | (a) `run-4005454ccd06` falsely returned `BLOCKED` on `"Open Daraz Pakistan..."`. (b) `run-679ddd3ae5a4` ignored Rule 10 and searched `"Daraz Pakistan b550 motherboard"`, landing on `gigabyte.com/pk/.../sp` (no prices) → `[]` → `xls.write` `ValueError`. (c) Current explicit-domain fix in `executors.py` prevents generic-word spam boosting but does **not** boost dotless brand names like `"Daraz Pakistan"`. | `live_daraz_b550.db` `run-4005454ccd06`, `run-679ddd3ae5a4` (`s0`–`s4`) | `FR-PLN-01..03`, `Doc 4 §5`, `INV-5` |
+| `DAT-01` | `S2` | `merlin/adapters/tools/executors.py` (`_xls_write`), `merlin/runtime.py` (`execute_live_dag`) | (a) Irrelevant catalog items saved without relevance/price validation (`"32 inch lcd ka motherboard not Android"`, mixed `1050` vs `"Rs. 1,050"`). (b) `xls.write` wrote to relative `"b550.csv"` instead of requested `D:\b550.csv` after `PermissionError: [Errno 13]` on `D:\b550.csv` (explains untracked root `b550.csv`!). (c) `run-1c5fb73934c5` remained stuck at `status=RUNNING` in `audit_runs`. | `live_daraz_b550.db` `s4`–`s7`, `audit_runs` | `FR-VER-01`, `FR-AUD-01` |
+| `VAL-01` | `S3` | `merlin/core/planning/validator.py` (`_REF_RE`) | No placeholder blocker (`Rule 11` `""` and `$100` prices pass cleanly). Minor edge case: literal `$USD`-style tokens would false-match as unresolved output refs. | Code inspection | `FR-PLN-04` |
+| `DIST-01` | `S2` | `merlin/core/loop.py` (`TrajectoryEntry`), `merlin/core/distiller.py` (`TrajectoryStore`, `distill_trajectory`) | **[FIXED & TESTED (`ADR-046`)]** Added `result_json` + `ALTER TABLE` migration + exact-match `$user_input_s<idx>` parameterization on `TypeAction`, `FsAction`, `ValueMatchesSpec`, `FileExistsSpec`, `FileHashSpec` (verified in `test_ct_dist_rply.py`). *(Remaining edge cases: `SelectAction` binding, substring mentions inside composed `/ai` drafts, `ReplayExecutor` handling of `AskUserAction` steps.)* | `git grep user_input_s` (0 hits before fix); `test_distiller_migrates_result_json_and_parameterizes_ask_user` passed | `INV-2`, `FR-PB-03`, `ADR-044` |
+| `DOC-01` | `S3` | `docs/PROJECT_MIND.md`, `docs/DECISIONS.md`, `.gitignore`, git branch | (a) `docs/PROJECT_MIND.md`: `## Phase 0–2 Loose Ends...` above H1, duplicate `2026-12-29`/`2026-12-28` headers, unchecked `SEC-1-ACT` & `HITL-ASK-01`, missing `GM-3 demo pending` / `AC-7 187.64 ms` notes, local username `UserDead` exposed. (b) `docs/DECISIONS.md` `KRN` row stale (`16` vs `18` before branch edits; `19` after). (c) `.gitignore` missing `*.zip`/`*.rar`. (d) Worked directly on `main` *(now moved to `fix/search-and-distill-inv2`)*. (e) `docs/evidence/GM3/` empty (`.gitkeep` only). | `git status`, `git diff`, `git check-ignore`, `docs/DECISIONS.md` | `Doc 2 Rule 7`, `Doc 2 §7`, `Doc 5 §9.1`, `NFR-7`, `BOOT-12` |
+
+---
+
+### Confirmed Working (Do NOT Rewrite — `Doc 2 §10`)
+- **`merlin/core/gates.py`:** `GateQueue` indefinite blocking (`INV-4`), `BatchManifest` (`G2`), `build_g5_captcha_request`, and `_ephemeral_secrets` masking (`SEC-1`).
+- **`merlin/core/loop.py`:** `KernelLoop.execute_step()` state machine, `INV-1` zero auto-retry on irreversible steps, `INV-6` audit chaining, `SEC-1-ACT` `redact_type_action_json()`.
+- **`merlin/adapters/perception/dom.py`:** Recursive `clearStamps`, open Shadow DOM & same-origin iframe traversal, `capture_screenshot()` password/card/OTP masking.
+- **`live_recruit_chat2.db` (`run-b15ece3f3957`):** Password masking (`s19`/`s20` `[REDACTED]` / `"***"`), `<select>` option verification (`s8`/`s9`), `TypeAction` read-back (`s1`–`s6`, `s13`, `s15`, `s18`, `s20`), and final submit `G1` (`s23`).
+- **`merlin/core/planning/validator.py`:** Clean `graphlib` acyclicity, dynamic `$ref` URL guard, and `Rule 11` empty-string compatibility.
+
+---
+
+### Not Yet Inspected (Check Against Docs Next)
+- `merlin/adapters/tools/registry.json` — verify `browser.submit` `default_gate`/`irreversible` and search-vs-commit distinction (`HITL-07`).
+- `merlin/core/audit.py` & `merlin/clients/cli/app.py` — root cause of `run-1c5fb73934c5` remaining stuck at `status=RUNNING` (`DAT-01c`).
+- `merlin/core/replay.py` — verify replay behavior on distilled playbooks containing `AskUserAction` steps.
+- `merlin/core/dsl/models.py` — verify `SelectAction` field names for `distiller.py` exact-match binding.
+- `merlin/adapters/action/uia_act.py` — `cdp.py:read()` password mock test (`ADR-041`) and desktop parity check.
+- `docs/evidence/GM2/eval_table_v0.md` — confirm `M2.5` disclosure remains consistent with `Doc 2 Rule 2`.
+- `pytest-cov` — not yet installed in `.venv` (`Doc 5 §7.2` `core/ >= 70%` coverage).
+
 ## Phase 0–2 Loose Ends & Honest Disclosures (Non-Blocking for Phase 3)
 - [x] **Merge `SEC-1-ACT` (`fix/sec-1-action-redaction` @ `be019f8`):** Merged into `main` (`757de85`).
 - [ ] **`M2.5` Measurement Disclosure (`ADR-038` vs `Doc 2 M2.5`):** `docs/evidence/GM2/eval_table_v0.md` (`20/20`, `100.0%`) is **adapter-driven `live_eval`**, not full 20-task NL-planned first-run SR (full LLM-planned 20-task SR is deferred to `M4.2`, alongside existing `10/10` Web, `5/5` Win, and Bata NL runs).
@@ -7,10 +58,36 @@
 
 # MERLIN — Project Mind (Single-File AI & Team Context Handoff)
 
-> **Last updated:** 2026-12-28 (PKT)
-> **Canonical repo:** `https://github.com/rayyansuleman75/MERLIN` (Public, `SHA-1`, `protect-main` Ruleset)
-> **Last verified commit on `main`:** `485b30a` (PR #28 merged) | **In-flight:** `fix/phase2-audit-and-live-prompts` (PR #29 — Live Edge-Case Hardening)
-> **Active phase:** **Phase 2 (`GM-2` Breadth & Gates) — HARDENING & LIVE AUDIT (`PR #15–#29`, `164` tests)** → Next: merge PR #29 → run `ARCH-01a` single-loop PR → enter **Phase 3 (`GM-3` Amortization Engine)**. Verified live: `POOL-10` (`20/20`), `CMPT-03` (`10/10`), `OCRV-02` Gemini Vision (`3/3` icons, `INV-7`), `eval_table_v0.md` (`20/20` adapter-driven `live_eval`, `D1-02` Urdu/RTL & `D1-03` `D:->C:`), `10/10` real-website NL prompts (`WEB-01..10`), `5/5` Windows utility NL prompts (`WIN-01..05`), non-Wikipedia dynamic suite (MAL, ProPakistani GDP CSV, Solo Leveling, arXiv PDF), and `live12_bata.db` full URL parity + sorted Men New Arrivals CSV (`D:\Shoes_Summary.csv`).
+> **Last updated:** 2026-12-29 (PKT)  
+> **Canonical repo:** `https://github.com/rayyansuleman75/MERLIN` (Public, `SHA-1`, `protect-main` Ruleset)  
+> **Current HEAD on `main`:** `02bbc0a` | **Active Phase:** **Phase 3 (Amortization Engine)**  
+> **Workflow:** Feature Branch → Local CI → Remote Push → PR Gate (CI) → Squash & Merge → Sync `main` & Delete Branch.  
+> **Invariants Enforced:** `INV-1` (0 ungated irreversible actions), `INV-2` (0 user literals in playbooks), `INV-3` ($0.00 ledger), `INV-4` (indefinite gate wait), `INV-5` (kernel blindness — 0 site names in `core/`), `INV-6` (append-only audit chaining), `INV-7` (egress boundary), `INV-8` (idle guard <200ms).
+
+---
+
+## 1. Executive Summary & Architecture
+- **Identity:** MERLIN is a supervised, local-first automation agent for web and Windows desktop tasks with blocking human-in-the-loop safety gates and zero-LLM deterministic playbook replay ($0.00 runtime cost).
+- **Core Principles:** Safety over capability; Structure over pixels (DOM/UIA → OCR → Vision); API over GUI; Amortization over repetition; Kernel blindness (`INV-5`).
+- **Narrow Waist:** Inbound compact element list (§6.2) → Model Router → Outbound Action DSL v1 (§6.3, frozen at 15 verbs).
+
+---
+
+## 2. Recent Milestones & ADR History
+- **`ADR-040`–`ADR-043` (M3.1–M3.2):** Unified `execute_live_dag` on `KernelLoop.execute_step()`; `SEC-1-ACT` action redaction; `distill_trajectory` recovered-run support & `audit_playbooks_inv2.py` CI gate; `ReplayExecutor` `perceive_mode="lazy"`, replay stats auto-persistence & `rply_latency_bench.py`.
+- **`ADR-044` (HITL-ASK-01):** Mid-execution `ask_user` via `G3`, ephemeral password transfer (`SEC-1`), pre-submit required-field guard, DOM type/label cleanups, and pool overflow (`gemini-small`, `openrouter-gemma`).
+- **`ADR-045` (HITL-ASK-02):** Immutable `task_text` preservation, semantic-step planner Rule 12, unmatched-step skip via `DoneAction`, pre-submit semantic field inference, and conversational `_DraftSession` (`/ai` draft, `/edit` via notepad, `/prev` rollback).
+
+---
+
+## 3. Phase 3 (Amortization Engine) Status
+- [x] **M3.1 Distiller Hardened (`DIST-01..05`):** Complete & CI-gated via `scripts/audit_playbooks_inv2.py` (`ADR-042`; `GM-3` demo pending per Doc 3 §12; non-sensitive `ask_user` auto-parameterization still open per `ADR-044`).
+- [x] **M3.2 Replay Honest (`RPLY-01..04`):** Parameter rebinding, stats persistence, and lazy perceive complete (`ADR-043`; `GM-3` demo pending; `web_lazy p50=187.64 ms > 150 ms` disclosed per `AC-7`/`NFR-2`).
+- [ ] **M3.3 Healing Measurable (`HEAL-01..03, 05`):** Multi-signal fingerprints, weighted matcher (`≥0.9` auto, `0.6–0.9` verify, `<0.6` LLM), and drift-injection rig (`HR` metric).
+- [ ] **M3.4 Closed-Loop Healing (`HEAL-04, 06`):** Break → heal → continue → fingerprint update without human touch, and `R12` false-positive hunt.
+- [ ] **M3.5 Regression Bed Frozen (`EVAL-05`):** 20-task suite frozen + CI PR gate hook.
+- [ ] **Phase Gate (GM-3):** Three timed captures in `/docs/evidence/GM3/` (first-run, instant replay, break-heal).
+
 > **Team reality:** Solo developer (`Rayyan Suleman`) building everything to spec; ignore academic calendar/deadlines and 3-person split for now.
 > **Purpose:** Authoritative living context file. Any new AI or contributor reads this file first, and updates it at **each phase gate (`GM-x`)** or before a long break.
 > **Security rule:** Never place API keys, `.env` values, passwords, private emails, share slugs, or raw ad-tracking URLs in this file.
@@ -41,12 +118,12 @@
 ### 3. Pre-Phase-3 Safety Check & Scheduled Phase 3–5 Backlog (Separate Atomic PRs)
 
 #### A. Pre-Phase-3 Safety Audit (Tiny Standalone PR Before Authenticated Flows / `GM-3`)
-- [ ] **SEC-1-ACT (`S1/S2` | `SEC-1`, `NFR-9`, `INV-2`)** — `AuditStore.append_step()` (`merlin/core/audit.py`) stores `action_json` verbatim (passwords are already masked in `read_back_value` and `capture_screenshot()`). Audit/redact password-field `TypeAction.text` before persisting to `audit_steps` / `run_trajectories` (without breaking non-password replay tests).
+- [x] **SEC-1-ACT (`S1/S2` | `SEC-1`, `NFR-9`, `INV-2`)** — Completed in `ADR-041` (`redact_type_action_json()` + `is_sensitive_action` + `read()` masking; dedicated `cdp.py:read()` mock test remains noted).
 
 #### B. Phase 3 (`GM-3` — Amortization Engine, Separate PRs)
 - [x] **M3.1 / DIST-02..04 & FU-03 (`FR-PB-01..05`, `INV-2`)** — *Implemented on `feat/m3-1-distiller-hardening` (`ADR-042`).* Updated `distill_trajectory()` (`merlin/core/distiller.py`) to skip superseded `verify_passed=False` rows on recovered runs (still rejecting empty, zero-pass, or trailing-failed runs, plus strict opt-out), auto-parameterize redacted `"***"` credentials (`$secret_s<idx>`), fix `_infer_gate_kind()` via token-boundary regex (`FU-03`), and add `audit_playbook_literals()` / `audit_playbooks_dir()`. Added `PlaybookStore.list_playbooks()` (`merlin/core/playbook.py`), CI-gated `scripts/audit_playbooks_inv2.py` (`.github/workflows/ci.yml`), and `test_ct_dist_m31_hardening...` (`tests/contracts/test_ct_dist_rply.py`). Verified: `ruff` clean, `mypy` clean (`118` files), `171 passed`.
 - [x] **M3.2 / RPLY-02..04 & FU-04 (`FR-PB-06..08`, `NFR-2`)** — *Implemented on `feat/m3-2-replay-hardening` (`ADR-043`).* Added `perceive_mode="lazy"` default + `step_latencies_ms` / `p50_step_ms` / `nfr2_ok` (`ReplayExecutor`, `merlin/core/replay.py`), `heals` delta + explicit file-path safety on `PlaybookStore.update_stats()` (`merlin/core/playbook.py`), auto stats update + `InterpolationError` catch + `playbook-stats` CLI (`app.py`, `reports.py`), `×3` row-file + `lazy`/`always` contract tests (`test_ct_dist_rply.py`), and `scripts/rply_latency_bench.py`. Verified: `ruff` clean, `mypy` clean (`119` files), `173 passed`; `rply_latency_bench.py --runs 5` (`LLM Delta=0`): `fs_copy=30.59 ms` (`PASS`), `desktop_stub_lazy=11.43 ms` (`PASS`), `web_lazy=187.64 ms` vs `web_always=204.80 ms` (200 ms `click()` settle / DOM `probe()`, disclosed per Doc 5 §1.6). `NFR-7`: `2` Ph3 / `16` total.
-- [ ] **HITL-ASK-01 (Pre-`M3.3` Priority — Mid-Execution `ask_user` -> `G3`):** Wire `AskUserAction` + unfilled-`required`-field handling across `planner.py`, `gates.py`, `loop.py`, `runtime.py`, and `gates_prompt.py` so missing runtime inputs trigger `G3` HITL prompts instead of guessing/skipping.
+- [x] **HITL-ASK-01 (`ADR-044`, `ADR-045`):** Completed — mid-execution `AskUserAction` via `G3`, ephemeral secret transfer, pre-submit required-field guard, and conversational `_DraftSession` (`/ai`, `/edit`, `/prev`). Remaining follow-up: non-sensitive `ask_user` auto-parameterization in `distiller.py`.
 - [ ] **M3.3–M3.4 / HEAL-01..06** — Multi-signal fingerprints, weighted matcher (`>=0.9` / `0.6–0.9` / `<0.6`), scope-limited re-locate + `es.exe`, zero-touch `break -> heal -> continue -> update` loop, drift-injection rig (`HR`), and `R12` false-positive hunt.
 - [ ] **M3.5 / EVAL-05** — Freeze 20-task regression bed + PR gate hook (proven by red test); capture `docs/evidence/GM3/` (first-run / replay / break-heal).
 

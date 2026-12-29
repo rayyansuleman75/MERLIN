@@ -613,3 +613,314 @@ def test_draft_session_tracks_full_values_and_undo_history(
     edited = rt._edit_text_in_external_editor_sync("Initial")
     assert edited == "Edited in notepad"
     assert launched and launched[0][0] == "notepad"
+
+
+def test_compact_g3_rendering_batch_parser_and_search_submit_guard() -> None:
+    """Compact G3 hides raw DOM wall, batch parser preserves commas, search skips G1."""
+    from merlin.clients.cli.gates_prompt import render_gate_evidence
+    from merlin.core.compact import render_compact_state
+    from merlin.runtime import _is_submit_click, _parse_batched_field_answers
+
+    input_req = build_g3_request(
+        gate_id="g3-in",
+        run_id="r1",
+        step_index=0,
+        intended_action='{"verb":"ask_user","question":"City?"}',
+        question="Enter city",
+        compact_state="[1] input 'City'",
+        prompt_purpose="input",
+    )
+    buf = io.StringIO()
+    render_gate_evidence(input_req, buf)
+    out = buf.getvalue()
+    assert "MERLIN [INPUT REQUIRED]" in out
+    assert "Intended Action" not in out
+    assert "[1] input" not in out
+
+    disambig_req = build_g3_request(
+        gate_id="g3-dis",
+        run_id="r1",
+        step_index=0,
+        intended_action="resolve_target('images')",
+        candidates=[{"path": "D:/a/images", "count": 2, "size_bytes": 100}],
+        compact_state="[1] dir",
+    )
+    buf2 = io.StringIO()
+    render_gate_evidence(disambig_req, buf2)
+    assert "Intended Action" in buf2.getvalue()
+
+    parsed = _parse_batched_field_answers(
+        "1=Built Python, Playwright apps, 2=immediately, 9=ignored", 2
+    )
+    assert parsed == {1: "Built Python, Playwright apps", 2: "immediately"}
+    assert _parse_batched_field_answers("one", 2) == {}
+
+    rendered = render_compact_state(
+        CompactPageState(
+            title="Store",
+            mode="dom",
+            elements=(
+                ElementRecord(
+                    role="button",
+                    label="Search",
+                    attributes={"type": "submit", "region": "search"},
+                    selector_hint='[data-merlin-id="1"]',
+                ),
+                ElementRecord(
+                    role="button",
+                    label="Place Order",
+                    attributes={"type": "submit", "region": "main"},
+                    selector_hint='[data-merlin-id="2"]',
+                ),
+            ),
+        )
+    )
+    assert _is_submit_click(rendered, ClickAction(n=1)) is False
+    assert _is_submit_click(rendered, ClickAction(n=2)) is True
+
+
+async def test_live_dag_batches_fields_strips_ai_steering_and_replans_mismatch(
+    tmp_path: Path,
+) -> None:
+    """Tests FailAction grounded replan, /ai open-steering strip, and 2-field form batching."""
+    db_path = tmp_path / "slice4_e2e.db"
+    audit = AuditStore(db_path)
+    gates = GateQueue(
+        db_path,
+        on_decision=lambda req, dec: audit.record_gate_decision(
+            gate_id=req.gate_id,
+            run_id=req.run_id,
+            step_index=req.step_index,
+            kind=req.kind,
+            outcome=dec.outcome,
+            decided_by=dec.decided_by,
+            channel=dec.channel,
+            decided_ts_utc=dec.decided_ts_utc,
+            evidence_json=req.evidence.model_dump_json(),
+            note=dec.note,
+        ),
+    )
+    ckpts = CheckpointStore(db_path)
+    kill = KillSwitch()
+    reg = load_tool_registry()
+    secret = "BatchPw!88"
+    fields = {"name": "", "city": "", "pw": ""}
+    submit_clicks = 0
+
+    replan_json = json.dumps(
+        {
+            "status": "OK",
+            "task": "sort and submit",
+            "nodes": [
+                {"id": "s1_fix", "tool": "browser.click", "args": {"n": 1}, "description": "Sort"},
+                {
+                    "id": "s2",
+                    "tool": "browser.submit",
+                    "args": {"n": 1},
+                    "after": ["s1_fix"],
+                    "description": "Submit",
+                },
+            ],
+        }
+    )
+    cfg = PoolConfig(
+        role_to_tier={
+            "decide": "small",
+            "extract": "small",
+            "compact": "small",
+            "plan": "large",
+            "replan": "large",
+            "vision": "vision",
+        },
+        providers=(
+            ProviderConfig(
+                id="mock-small",
+                adapter="mock",
+                api_key_env="MOCK_KEY",
+                model="mock-s",
+                tier="small",
+                roles=("decide", "extract"),
+                priority=1,
+            ),
+            ProviderConfig(
+                id="mock-large",
+                adapter="mock",
+                api_key_env="MOCK_KEY",
+                model="mock-l",
+                tier="large",
+                roles=("plan", "replan"),
+                priority=1,
+            ),
+        ),
+    )
+    m_small = DeterministicMockProvider(
+        [
+            MockStep(content=json.dumps({"verb": "fail", "reason": "MISMATCH: combobox present"})),
+            MockStep(
+                content=json.dumps({"verb": "ask_user", "question": "Proceed?", "options": []})
+            ),
+            MockStep(content=json.dumps({"verb": "done", "summary": "skipped per operator"})),
+            MockStep(content=json.dumps({"verb": "click", "n": 5})),
+        ],
+        provider_id="mock-small",
+        model="mock-s",
+    )
+    m_large = DeterministicMockProvider(
+        [MockStep(content=replan_json)],
+        provider_id="mock-large",
+        model="mock-l",
+    )
+    router = ModelRouter(
+        cfg, CallLedger(tmp_path / "l.db"), adapters={"mock-small": m_small, "mock-large": m_large}
+    )
+    runtime = MultiBodyRuntime(router=router)
+
+    async def _fake_perceive() -> CompactPageState:
+        return CompactPageState(
+            title="Catalog Form",
+            url="https://shop.test/items",
+            mode="dom",
+            elements=(
+                ElementRecord(
+                    role="button",
+                    label="Sort By: Best Match",
+                    expanded=False,
+                    selector_hint='[data-merlin-id="1"]',
+                ),
+                ElementRecord(
+                    role="input",
+                    label="Full Name",
+                    value=fields["name"],
+                    required=True,
+                    selector_hint='[data-merlin-id="2"]',
+                ),
+                ElementRecord(
+                    role="input",
+                    label="City",
+                    value=fields["city"],
+                    required=True,
+                    selector_hint='[data-merlin-id="3"]',
+                ),
+                ElementRecord(
+                    role="input",
+                    label="Password",
+                    value=fields["pw"],
+                    required=True,
+                    is_password=True,
+                    selector_hint='[data-merlin-id="4"]',
+                ),
+                ElementRecord(
+                    role="button",
+                    label="Submit",
+                    attributes={"type": "submit"},
+                    selector_hint='[data-merlin-id="5"]',
+                ),
+            ),
+        )
+
+    async def _fake_act(action: Any, step_index: int) -> ResultEnvelope:
+        nonlocal submit_clicks
+        if isinstance(action, TypeAction):
+            if action.n == 2:
+                fields["name"] = action.text
+                return ResultEnvelope(
+                    action_id=f"a-{step_index}",
+                    verb="type",
+                    success=True,
+                    output={"read_back_matched": True, "read_back_value": action.text},
+                    latency_ms=1.0,
+                )
+            if action.n == 3:
+                fields["city"] = action.text
+                return ResultEnvelope(
+                    action_id=f"a-{step_index}",
+                    verb="type",
+                    success=True,
+                    output={"read_back_matched": True, "read_back_value": action.text},
+                    latency_ms=1.0,
+                )
+            if action.n == 4:
+                fields["pw"] = action.text
+                return ResultEnvelope(
+                    action_id=f"a-{step_index}",
+                    verb="type",
+                    success=True,
+                    output={"read_back_matched": True, "read_back_value": "***"},
+                    latency_ms=1.0,
+                )
+        if isinstance(action, ClickAction) and action.n == 5:
+            submit_clicks += 1
+            return ResultEnvelope(
+                action_id=f"a-{step_index}",
+                verb="click",
+                success=True,
+                output={"navigated": True, "url": "https://shop.test/done"},
+                latency_ms=1.0,
+            )
+        raise AssertionError(f"Unexpected action: {action!r}")
+
+    runtime.perceive = _fake_perceive  # type: ignore[method-assign]
+    runtime.act = _fake_act  # type: ignore[method-assign]
+    dag = DagPlan(
+        task="sort and submit",
+        nodes=(DagNode(id="s1", tool="browser.click", args={"n": 1}, description="Sort"),),
+    )
+
+    replies = iter(["/ai skip sorting", "1=Ali Khan, 2=Lahore", secret])
+    g3_count = 0
+
+    async def _op() -> None:
+        nonlocal g3_count
+        while True:
+            for rec in gates.list_pending():
+                if rec.request.kind == "G3":
+                    g3_count += 1
+                    gates.submit_decision(
+                        GateDecision(
+                            gate_id=rec.request.gate_id,
+                            outcome="approve",
+                            decided_by="op",
+                            channel="cli",
+                            note=next(replies),
+                        )
+                    )
+                else:
+                    gates.submit_decision(
+                        GateDecision(
+                            gate_id=rec.request.gate_id,
+                            outcome="approve",
+                            decided_by="op",
+                            channel="cli",
+                        )
+                    )
+            if submit_clicks == 1 and not gates.list_pending():
+                break
+            await asyncio.sleep(0.01)
+
+    op_t = asyncio.create_task(_op())
+    try:
+        rep = await execute_live_dag(
+            dag,
+            reg,
+            runtime,
+            audit_store=audit,
+            gate_queue=gates,
+            checkpoint_store=ckpts,
+            kill_switch=kill,
+            run_id="r-slice4",
+        )
+    finally:
+        op_t.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await op_t
+
+    assert rep.status == "COMPLETED"
+    assert g3_count == 3  # 1 open steer + 1 batched (Name+City) + 1 masked password
+    assert fields == {"name": "Ali Khan", "city": "Lahore", "pw": secret}
+    assert submit_clicks == 1
+    assert _db_contains_text(db_path, secret) is False
+    # Replanner received live DOM state & URL; /ai prefix was stripped for open steering.
+    replan_req_text = m_large.recorded_requests[0].messages[-1].content
+    assert "Sort By: Best Match" in replan_req_text
+    assert "https://shop.test/items" in replan_req_text
+    assert any(v == "skip sorting" for v in rep.outputs.values())

@@ -11,6 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from merlin.core.planning.registry import ToolParamType, ToolRegistry
 
 _REF_RE = re.compile(r"\$([a-zA-Z_][a-zA-Z0-9_]*)(?:\.[a-zA-Z0-9_]+)*")
+MAX_CLARIFY_QUESTIONS = 3
 
 
 class DagNode(BaseModel):
@@ -46,16 +47,26 @@ class BlockedPlan(BaseModel):
     missing_capabilities: tuple[str, ...] = ()
 
 
+class ClarifyPlan(BaseModel):
+    """Upfront goal clarification emitted before execution when critical info is missing."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    status: Literal["CLARIFY"] = "CLARIFY"
+    questions: tuple[str, ...] = Field(min_length=1)
+
+
 class PlannerEnvelope(BaseModel):
     """Single Pydantic schema for structured LLM planner output (compatible with POOL-08)."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    status: Literal["OK", "BLOCKED"]
+    status: Literal["OK", "BLOCKED", "CLARIFY"]
     task: str = ""
     nodes: tuple[DagNode, ...] = ()
     reason: str = ""
     missing_capabilities: tuple[str, ...] = ()
+    questions: tuple[str, ...] = ()
 
     @model_validator(mode="after")
     def validate_status_fields(self) -> PlannerEnvelope:
@@ -63,14 +74,21 @@ class PlannerEnvelope(BaseModel):
             raise ValueError("status='OK' requires at least one node")
         if self.status == "BLOCKED" and not self.reason.strip():
             raise ValueError("status='BLOCKED' requires a non-empty reason")
+        if self.status == "CLARIFY" and not any(q.strip() for q in self.questions):
+            raise ValueError("status='CLARIFY' requires at least one non-empty question")
         return self
 
-    def to_plan(self, *, fallback_task: str) -> DagPlan | BlockedPlan:
+    def to_plan(self, *, fallback_task: str) -> DagPlan | BlockedPlan | ClarifyPlan:
         if self.status == "BLOCKED":
             return BlockedPlan(
                 reason=self.reason.strip(),
                 missing_capabilities=self.missing_capabilities,
             )
+        if self.status == "CLARIFY":
+            clean_qs = tuple(q.strip() for q in self.questions if q.strip())[
+                :MAX_CLARIFY_QUESTIONS
+            ]
+            return ClarifyPlan(questions=clean_qs)
         task_val = self.task.strip() or fallback_task
         return DagPlan(task=task_val, nodes=self.nodes)
 

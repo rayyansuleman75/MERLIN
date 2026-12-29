@@ -38,7 +38,7 @@
       "description": "Summarize, extract, or compare text via the model pool.",
       "params": {
         "text": {"type": "str", "required": true, "description": "Source text to analyze."},
-        "instruction": {"type": "str", "required": false, "description": "Guidance prompt. When output feeds xls.write, explicitly instruct: return ONLY a raw JSON array of objects (no CSV, no markdown prose)."}
+        "instruction": {"type": "str", "required": false, "description": "Guidance prompt. When extracting products or records for a user query, include ONLY items matching the requested product/specs (exclude unrelated accessories/ads) and keep numeric/currency fields consistent. When output feeds xls.write, explicitly instruct: return ONLY a raw JSON array of objects (no CSV, no markdown prose)."}
       },
       "returns": "str",
       "irreversible": false,
@@ -190,7 +190,7 @@
     },
     {
       "name": "browser.submit",
-      "description": "Submit a web form (G1 gated). Runtime observes live DOM before each step; no snapshot tool needed.",
+      "description": "Submit a state-changing web form (login/register/apply/checkout/order/send/delete; G1 gated). For read-only site search boxes, use browser.type with browser.press('enter') or browser.click instead. Runtime observes live DOM before each step; no snapshot tool needed.",
       "params": {
         "n": {"type": "int", "required": true, "description": "Placeholder index (e.g. 1); runtime resolves actual submit control from description."}
       },
@@ -210,7 +210,7 @@
       "name": "browser.extract",
       "description": "Extract readable main-content text from the currently open web page.",
       "params": {
-        "max_chars": {"type": "int", "required": false, "description": "Max characters to return (default 8000)."},
+        "max_chars": {"type": "int", "required": false, "description": "Max characters to return (default 12000, max 20000)."},
         "selector": {"type": "str", "required": false, "description": "Optional CSS selector scope."}
       },
       "returns": "dict",

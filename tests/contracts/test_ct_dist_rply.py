@@ -659,3 +659,154 @@ async def test_ct_rply_m32_lazy_vs_always_perceive_and_p50_latency(tmp_path: Pat
     )
     assert perceive_calls == 2
     assert len(rep_always.step_latencies_ms) == 2
+
+
+def test_distiller_migrates_result_json_and_parameterizes_ask_user(tmp_path: Path) -> None:
+    """Legacy DBs migrate result_json; non-sensitive ask_user exact-matches cleanly (INV-2)."""
+    import json
+    import sqlite3
+
+    from merlin.core.distiller import TrajectoryStore, audit_playbook_literals
+    from merlin.core.dsl import AskUserAction, ResultEnvelope
+    from merlin.core.loop import TrajectoryEntry
+
+    db_path = tmp_path / "legacy_traj.db"
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute(
+            """
+            CREATE TABLE run_trajectories (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                run_id TEXT NOT NULL,
+                step_index INTEGER NOT NULL CHECK (step_index >= 0),
+                compact_state TEXT NOT NULL,
+                action_json TEXT NOT NULL,
+                verify_passed INTEGER NOT NULL CHECK (verify_passed IN (0, 1)),
+                verify_reason TEXT NOT NULL,
+                gate_id TEXT,
+                recorded_ts_utc TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO run_trajectories (
+                run_id, step_index, compact_state, action_json,
+                verify_passed, verify_reason, gate_id, recorded_ts_utc
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "r-old",
+                0,
+                "[PAGE]",
+                ClickAction(n=1).model_dump_json(),
+                1,
+                "ok",
+                None,
+                "2026-12-28T00:00:00+00:00",
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    store = TrajectoryStore(db_path)
+    old_entries = store.load_run("r-old")
+    assert len(old_entries) == 1
+    assert old_entries[0].result_json is None
+
+    def _ask_res(ans: str, *, sensitive: bool = False) -> str:
+        return ResultEnvelope(
+            action_id="a",
+            verb="ask_user",
+            success=True,
+            output={"answer": ans, "is_password": sensitive, "sensitive": sensitive},
+            latency_ms=0.0,
+        ).model_dump_json()
+
+    run_id = "r-ask-dist"
+    entries = (
+        TrajectoryEntry(
+            run_id=run_id,
+            step_index=0,
+            compact_state="[PAGE]",
+            action_json=AskUserAction(question="Email?").model_dump_json(),
+            verify_passed=True,
+            verify_reason="operator provided G3 clarification",
+            gate_id=f"{run_id}-s0-G3",
+            result_json=_ask_res("ali@example.com"),
+        ),
+        TrajectoryEntry(
+            run_id=run_id,
+            step_index=1,
+            compact_state="[PAGE]",
+            action_json=TypeAction(n=2, text="ali@example.com").model_dump_json(),
+            verify_passed=True,
+            verify_reason="ok",
+        ),
+        TrajectoryEntry(
+            run_id=run_id,
+            step_index=2,
+            compact_state="[PAGE]",
+            action_json=AskUserAction(question="Pick 1 or 2?").model_dump_json(),
+            verify_passed=True,
+            verify_reason="operator provided G3 clarification",
+            gate_id=f"{run_id}-s2-G3",
+            result_json=_ask_res("1"),
+        ),
+        TrajectoryEntry(
+            run_id=run_id,
+            step_index=3,
+            compact_state="[PAGE]",
+            action_json=TypeAction(n=3, text="file_1.csv").model_dump_json(),
+            verify_passed=True,
+            verify_reason="ok",
+        ),
+        TrajectoryEntry(
+            run_id=run_id,
+            step_index=4,
+            compact_state="[PAGE]",
+            action_json=AskUserAction(question="Password?").model_dump_json(),
+            verify_passed=True,
+            verify_reason="operator provided G3 clarification",
+            gate_id=f"{run_id}-s4-G3",
+            result_json=_ask_res("***", sensitive=True),
+        ),
+        TrajectoryEntry(
+            run_id=run_id,
+            step_index=5,
+            compact_state="[PAGE]",
+            action_json=TypeAction(n=4, text="***").model_dump_json(),
+            verify_passed=True,
+            verify_reason="ok",
+        ),
+    )
+    for e in entries:
+        store.record(e)
+
+    loaded = store.load_run(run_id)
+    assert loaded[0].result_json is not None
+    assert json.loads(loaded[0].result_json)["output"]["answer"] == "ali@example.com"
+
+    pb = distill_trajectory(
+        run_id=run_id,
+        name="ask_user_param_pb",
+        entries=loaded,
+        verifications=(None, ValueMatchesSpec(expected="ali@example.com"), None, None, None, None),
+        strict_parameterization=False,
+    )
+    step_email = pb.steps[1].action
+    step_email_ver = pb.steps[1].verify
+    step_file = pb.steps[3].action
+    step_secret = pb.steps[5].action
+    assert isinstance(step_email, TypeAction) and step_email.text == "$user_input_s0"
+    assert isinstance(step_email_ver, ValueMatchesSpec)
+    assert step_email_ver.expected == "$user_input_s0"
+    # Single-char answer '1' must never corrupt substrings inside 'file_1.csv'.
+    assert isinstance(step_file, TypeAction) and step_file.text == "file_1.csv"
+    # Sensitive '***' stays on SEC-1-ACT '$secret_s5', never '$user_input_s4'.
+    assert isinstance(step_secret, TypeAction) and step_secret.text == "$secret_s5"
+    assert pb.params == ("secret_s5", "user_input_s0")
+    assert "user_input_s2" not in pb.params
+    violations = audit_playbook_literals(pb)
+    assert len(violations) == 1 and "step 4" in violations[0]

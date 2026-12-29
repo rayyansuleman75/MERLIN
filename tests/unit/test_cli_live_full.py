@@ -267,10 +267,13 @@ def _make_plan_router(db_path: Path, steps: list[MockStep]) -> ModelRouter:
 
 def test_cli_live_production_persists_aborted_on_g3_abort(tmp_path: Path) -> None:
     db_path = tmp_path / "abort.db"
-    router = _make_plan_router(db_path, [])
+    clarify_json = json.dumps(
+        {"status": "CLARIFY", "questions": ["Which genre or criteria should be used?"]}
+    )
+    router = _make_plan_router(db_path, [MockStep(content=clarify_json)])
     out = io.StringIO()
     code = cli_main(
-        ["run", "--live", "--task", "Find top 10 books", "--db", str(db_path)],
+        ["run", "--live", "--task", "Recommend a book", "--db", str(db_path)],
         stream=out,
         input_fn=lambda _p: "x",
         router=router,
@@ -961,3 +964,124 @@ async def test_gate_edit_rejects_incompatible_verb_on_fs_delete(tmp_path: Path) 
 
     assert rep.status == "FAILED"
     assert keep.is_file()
+
+
+def test_compact_overflow_only_sort_and_product_link_dedup() -> None:
+    """Small pages keep natural DOM order; large pages boost dialog/query_hint & dedup links."""
+    from merlin.core.compact import CompactPageState, ElementRecord, render_compact_state
+
+    small = CompactPageState(
+        title="Small Form",
+        mode="dom",
+        elements=(
+            ElementRecord(role="input", label="Email"),
+            ElementRecord(role="button", label="Submit"),
+        ),
+    )
+    r_small = render_compact_state(small, max_tokens=3000, query_hint="submit form")
+    assert [e.label for e in r_small.element_map.values()] == ["Email", "Submit"]
+
+    chrome_links = tuple(
+        ElementRecord(
+            role="link",
+            label=f"Nav Link {i}",
+            value=f"/nav/{i}",
+            attributes={"region": "chrome"},
+        )
+        for i in range(40)
+    )
+    dup_cards = (
+        ElementRecord(
+            role="link",
+            label="Running Shoe X",
+            value="/p/shoe-x",
+            attributes={"region": "main", "ctx": "Rs. 3,000"},
+        ),
+        ElementRecord(
+            role="link",
+            label="Running Shoe X",
+            value="/p/shoe-x",
+            attributes={"region": "main", "ctx": "Rs. 3,000"},
+        ),
+    )
+    big = CompactPageState(
+        title="Big Store",
+        mode="dom",
+        elements=(
+            *chrome_links,
+            ElementRecord(
+                role="link",
+                label="New Arrivals",
+                value="/new-arrivals",
+                attributes={"region": "chrome"},
+            ),
+            *dup_cards,
+            ElementRecord(
+                role="button",
+                label="Confirm Cart",
+                attributes={"region": "dialog"},
+            ),
+        ),
+    )
+    r_big = render_compact_state(big, max_tokens=350, query_hint="new arrivals")
+    assert r_big.truncated is True
+    labels = [e.label for e in r_big.element_map.values()]
+    assert labels[0] == "Confirm Cart"
+    assert "New Arrivals" in labels
+    assert labels.count("Running Shoe X") == 1
+
+
+async def test_dom_opacity_combobox_price_context_and_cdp_click_state_flip(
+    tmp_path: Path,
+) -> None:
+    """opacity:0 readonly combobox surfaces cleanly, prices stay separated, click reports flip."""
+    from merlin.adapters.perception.dom import observe_web_page
+
+    html_file = tmp_path / "ecom_dom.html"
+    html_file.write_text(
+        """<html><body><main>
+        <div class="toolbar">
+          <span>Sort By:</span>
+          <div>
+            <input type="search" role="combobox" aria-expanded="false" aria-haspopup="listbox"
+              readonly style="opacity:0;width:100px;height:28px"
+              onclick="this.setAttribute('aria-expanded','true');
+                       document.getElementById('toast').textContent='Options opened';" />
+            <span>Best Match</span>
+          </div>
+        </div>
+        <article>
+          <a href="#p1"><img alt="Running Shoe X" /></a>
+          <h3>Running Shoe X</h3>
+          <span>Rs. 32,343</span><span>8</span>
+        </article>
+        <div id="toast" role="alert"></div>
+        </main></body></html>""",
+        encoding="utf-8",
+    )
+    mgr = PlaywrightManager(headless=True)
+    act = WebActuator(mgr, artifact_store=ArtifactStore(tmp_path / "audit"))
+    try:
+        page = await mgr.start()
+        await page.goto(html_file.as_uri(), wait_until="domcontentloaded")
+        st = await observe_web_page(page)
+        combo_idx = next(
+            i for i, e in enumerate(st.elements, 1)
+            if e.role == "button" and "Best Match" in e.label
+        )
+        combo = st.elements[combo_idx - 1]
+        assert combo.expanded is False
+        assert "Sort By:" in combo.label
+
+        shoe_link = next(e for e in st.elements if e.label == "Running Shoe X")
+        assert shoe_link.attributes.get("ctx") == "Rs. 32,343"
+
+        click_res = await act.click(ClickAction(n=combo_idx))
+        assert click_res["state_changed"] is True
+        assert click_res["expanded"] == "true"
+        assert click_res["new_alerts"] == ["Options opened"]
+
+        st2 = await observe_web_page(page)
+        assert ("alert", "Options opened") in st2.window_metadata
+    finally:
+        await mgr.close()

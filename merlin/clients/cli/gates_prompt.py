@@ -29,9 +29,26 @@ _BINARY_OPTION_PAIRS: frozenset[frozenset[str]] = frozenset(
 )
 
 
+_COMPACT_G3_TITLES: dict[str, str] = {
+    "clarify": "MERLIN [CLARIFICATION]",
+    "input": "MERLIN [INPUT REQUIRED]",
+    "draft_confirm": "MERLIN [DRAFT REVIEW]",
+}
+
+
 def render_gate_evidence(request: GateRequest, stream: TextIO) -> None:
-    """Display full gate evidence pack cleanly in the terminal."""
+    """Display compact prompts for simple G3 questions; full evidence for safety gates."""
     ev = request.evidence
+    purpose = ev.prompt_purpose
+    if request.kind == "G3" and purpose in _COMPACT_G3_TITLES:
+        stream.write("\n" + "-" * 48 + "\n")
+        stream.write(f"{_COMPACT_G3_TITLES[purpose]}\n")
+        if ev.screenshot_path:
+            stream.write(f"  Screenshot: {ev.screenshot_path}\n")
+        stream.write("-" * 48 + "\n")
+        stream.flush()
+        return
+
     stream.write("\n" + "=" * 64 + "\n")
     stream.write(f"HITL GATE [{request.kind}] REQUIRED  (gate_id={request.gate_id})\n")
     stream.write(f"  Run / Step     : {request.run_id} / step {request.step_index}\n")
@@ -141,7 +158,7 @@ def prompt_gate_decision_sync(
                     prompt_label = (
                         f"Select option [1-{len(cands)}] or exact label (or 'x' abort): "
                     )
-                elif not cands:
+                elif not cands and request.evidence.prompt_purpose != "clarify":
                     prompt_label = (
                         f"Enter answer, '{_AI_DRAFT_PREFIX} <msg>', '{_EDIT_DRAFT_CMD}', "
                         f"'{_UNDO_DRAFT_CMD}', or 'x' abort: "

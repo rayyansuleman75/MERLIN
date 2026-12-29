@@ -35,6 +35,10 @@ DEFAULT_GROUNDED_INSTRUCTION = (
 
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
 _PAGINATED_PATH_RE = re.compile(r"/page/(\d+)/?(?:$|\?|#)", re.IGNORECASE)
+_EXPLICIT_DOMAIN_RE = re.compile(
+    r"\b(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}\b",
+    re.IGNORECASE,
+)
 
 ToolFn = Callable[[dict[str, Any]], Awaitable[Any]]
 SearchFn = Callable[[str, int], Awaitable[list[dict[str, str]]]]
@@ -262,6 +266,18 @@ def _is_deep_paginated_url(url: str) -> bool:
     return match is not None and int(match.group(1)) >= 2
 
 
+def _query_domain_affinity(query: str, url: str) -> int:
+    """Prioritize URLs matching an explicit domain named in query (target-blind, INV-5)."""
+    domains = [
+        m.group(0).lower().removeprefix("www.")
+        for m in _EXPLICIT_DOMAIN_RE.finditer(query)
+    ]
+    if not domains:
+        return 0
+    netloc = (urlparse(url).netloc or "").lower().removeprefix("www.")
+    return 0 if any(netloc == d or netloc.endswith(f".{d}") for d in domains) else 1
+
+
 async def web_search(
     query: str,
     *,
@@ -275,7 +291,13 @@ async def web_search(
         raise ValueError("web.search limit must be >= 1")
     fn = search_fn if search_fn is not None else _default_web_search
     results = await fn(clean, limit)
-    return sorted(results, key=lambda r: _is_deep_paginated_url(r.get("url", "")))
+
+    def _sort_key(r: dict[str, str]) -> tuple[int, int]:
+        u = r.get("url", "")
+        # Primary: prefer domain matching query token; Secondary: demote page>=2.
+        return (_query_domain_affinity(clean, u), 1 if _is_deep_paginated_url(u) else 0)
+
+    return sorted(results, key=_sort_key)
 
 
 def _is_effectively_empty(raw: Any) -> bool:

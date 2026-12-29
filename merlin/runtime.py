@@ -53,6 +53,7 @@ from merlin.core.dsl import (
     AskUserAction,
     ClickAction,
     DoneAction,
+    FailAction,
     FsAction,
     GateKind,
     LaunchAction,
@@ -128,13 +129,17 @@ def resolve_adapter_element_id(rendered: RenderedCompactState, action_n: int) ->
     return int(match.group(1)) if match is not None else action_n
 
 
-_FILTER_GOAL_RE = re.compile(r"\b(?:filter|facet|narrow)\b", re.IGNORECASE)
+_FILTER_GOAL_RE = re.compile(r"\b(?:filter|facet|narrow|sort)\b", re.IGNORECASE)
 _SUBMIT_LABEL_RE = re.compile(r"\b(?:submit|register|save|send)\b", re.IGNORECASE)
 _COMPACT_ID_PREFIX_RE = re.compile(r"^\[(\d+)\]\s")
 _AI_DRAFT_PREFIX = "/ai"
 _UNDO_DRAFT_CMD = "/prev"
 _EDIT_DRAFT_CMD = "/edit"
 _DEFAULT_WIN_EDITOR = "notepad"  # Explicit OS fallback when VISUAL/EDITOR env vars are unset.
+MAX_ASK_USER_TURNS = 3  # Bounded multi-turn ask_user retries before escalation.
+MAX_HISTORY_LINES = 8  # Recent completed steps kept in decide/replan context.
+MAX_BATCH_FIELDS_PER_PROMPT = 6  # Cap batched form prompts to keep input readable.
+_BATCH_ENTRY_RE = re.compile(r"(?:^|[\n;]|\s*,\s*)(\d+)\s*[:=]\s*")
 _UNMATCHABLE_SKIP_TOOLS: frozenset[str] = frozenset(
     {"browser.type", "browser.select", "uia.type"}
 )
@@ -256,17 +261,37 @@ def _find_missing_required_fields(
 
 
 def _is_submit_click(rendered: RenderedCompactState, action: Action) -> bool:
-    """True when ClickAction targets a submit-class button element."""
+    """True for state-changing submit buttons; excludes read-only search-form buttons."""
     if not isinstance(action, ClickAction):
         return False
     for compact_n, elem in rendered.element_map.items():
         if resolve_adapter_element_id(rendered, compact_n) == action.n:
             if elem.role != "button":
                 return False
+            if elem.attributes.get("region") == "search":
+                return False
             return elem.attributes.get("type") == "submit" or bool(
                 _SUBMIT_LABEL_RE.search(elem.label)
             )
     return False
+
+
+def _parse_batched_field_answers(raw_text: str, count: int) -> dict[int, str]:
+    """Parse '1=val, 2=val' or newline/semicolon-separated replies (commas inside prose safe)."""
+    matches = list(_BATCH_ENTRY_RE.finditer(raw_text))
+    if not matches:
+        return {}
+    parsed: dict[int, str] = {}
+    for idx, match in enumerate(matches):
+        num = int(match.group(1))
+        if not (1 <= num <= count):
+            continue
+        start = match.end()
+        end = matches[idx + 1].start() if idx + 1 < len(matches) else len(raw_text)
+        val = raw_text[start:end].strip()
+        if val:
+            parsed[num] = val
+    return parsed
 
 
 def _find_element_by_adapter_id(
@@ -454,14 +479,16 @@ async def _draft_field_text(
         "2. When Previous draft is given, perform a SURGICAL edit: change ONLY what the "
         "operator asked and preserve all untouched items, names, and details intact unless "
         "told to rewrite from scratch.\n"
-        "3. Fact check against Original task + Filled fields + Session history: do NOT "
-        "fabricate unrequested degrees, employers, dates, years of experience, or extra "
-        "item details.\n"
+        "3. Use Original task + Filled fields + Session history as baseline. Honor explicit "
+        "new facts requested inside Operator instruction (e.g., expanding 'web dev' to "
+        "'web and mobile dev') in 'draft' — NEVER fabricate unrequested degrees, employers, "
+        "dates, years of experience, or details the operator did not state.\n"
         "4. For direct identifier/contact fields (phone, email, URL, ID), NEVER invent a "
         'placeholder if missing — set "draft" to "" and state what is missing in "note".\n'
-        "5. If the instruction conflicts with known context (different counts, names, or "
-        'claims), state the mismatch clearly in "note" while still honoring the explicit '
-        'instruction in "draft". Otherwise set "note" to null.'
+        "5. If Operator instruction adds facts not in Original task / Filled fields / "
+        "Session history (or conflicts with them), STILL honor the instruction in 'draft' "
+        "and explicitly flag what was added or changed in 'note' so the operator verifies "
+        'before using. Otherwise set "note" to null.'
     )
     prev_block = f"\n\nPrevious draft:\n{previous_draft}" if previous_draft else ""
     user_prompt = (
@@ -506,17 +533,35 @@ async def _decide_action_with_target(
     page_url: str | None,
     *,
     allow_done: bool = False,
+    task_text: str = "",
+    recent_history: str = "",
+    last_alerts: tuple[str, ...] = (),
+    allow_mismatch_fail: bool = False,
 ) -> _DecisionWithTarget:
     is_overridden = (
         type(runtime).decide is not MultiBodyRuntime.decide
         or "decide" in vars(runtime)
     )
-    if is_overridden:
-        dec = _DecisionWithTarget(
-            action=await runtime.decide(step, rendered, allow_done=allow_done)
+
+    async def _call_decide(
+        target_step: PlanStep,
+        target_rendered: RenderedCompactState,
+    ) -> _DecisionWithTarget:
+        if is_overridden:
+            return _DecisionWithTarget(
+                action=await runtime.decide(target_step, target_rendered, allow_done=allow_done)
+            )
+        return await runtime.decide_with_target(
+            target_step,
+            target_rendered,
+            allow_done=allow_done,
+            task_text=task_text,
+            recent_history=recent_history,
+            last_alerts=last_alerts,
+            allow_mismatch_fail=allow_mismatch_fail,
         )
-    else:
-        dec = await runtime.decide_with_target(step, rendered, allow_done=allow_done)
+
+    dec = await _call_decide(step, rendered)
 
     action = dec.action
     if isinstance(action, ClickAction):
@@ -532,17 +577,7 @@ async def _decide_action_with_target(
                             )
                         }
                     )
-                    dec = (
-                        _DecisionWithTarget(
-                            action=await runtime.decide(
-                                retry_step, rendered, allow_done=allow_done
-                            )
-                        )
-                        if is_overridden
-                        else await runtime.decide_with_target(
-                            retry_step, rendered, allow_done=allow_done
-                        )
-                    )
+                    dec = await _call_decide(retry_step, rendered)
                     action = dec.action
                 break
     if (
@@ -562,13 +597,7 @@ async def _decide_action_with_target(
         action.n,
         page_url,
     )
-    retry_dec = (
-        _DecisionWithTarget(
-            action=await runtime.decide(step, filtered, allow_done=allow_done)
-        )
-        if is_overridden
-        else await runtime.decide_with_target(step, filtered, allow_done=allow_done)
-    )
+    retry_dec = await _call_decide(step, filtered)
     if isinstance(retry_dec.action, ClickAction) and retry_dec.action.n in excluded_adapter:
         raise RuntimeError(
             f"Filter step {step.step_index} selected cross-path nav link "
@@ -584,14 +613,24 @@ async def _decide_for_step(
     page_url: str | None,
     *,
     allow_done: bool = False,
+    task_text: str = "",
+    recent_history: str = "",
+    last_alerts: tuple[str, ...] = (),
+    allow_mismatch_fail: bool = False,
 ) -> Action:
     return (
         await _decide_action_with_target(
-            runtime, step, rendered, page_url, allow_done=allow_done
+            runtime,
+            step,
+            rendered,
+            page_url,
+            allow_done=allow_done,
+            task_text=task_text,
+            recent_history=recent_history,
+            last_alerts=last_alerts,
+            allow_mismatch_fail=allow_mismatch_fail,
         )
     ).action
-
-
 class ProfileLookup(Protocol):
     def select_perception_mode(
         self,
@@ -940,6 +979,10 @@ class MultiBodyRuntime:
         rendered: RenderedCompactState,
         *,
         allow_done: bool = False,
+        task_text: str = "",
+        recent_history: str = "",
+        last_alerts: tuple[str, ...] = (),
+        allow_mismatch_fail: bool = False,
     ) -> _DecisionWithTarget:
         """Select next Action DSL verb plus optional target_n metadata for ask_user."""
         if self._router is None:
@@ -959,14 +1002,32 @@ class MultiBodyRuntime:
             "option, emit 'select' with that exact option — do NOT emit 'ask_user'. Only "
             "emit 'ask_user' when a required or user-specific value has NO literal or "
             "semantic match in the task or prior outputs; never invent personal data. "
-            "Format:\n"
-            '   {"verb": "ask_user", "question": "Provide <label> for <role> [<n>].", '
+            "Write questions in plain operator English — NEVER ask for element index "
+            "numbers or DOM IDs. Format:\n"
+            '   {"verb": "ask_user", "question": "What value should I enter for <label>?", '
             '"options": [], "target_n": <n>}\n'
             '   (Include "options" when target is a <select>.)\n'
         )
+        mismatch_rule = (
+            "9. If the expected control/section is missing on this page or the page "
+            "drifted off-section so this step cannot be done safely as planned, return "
+            '{"verb": "fail", "reason": "MISMATCH: <what exists vs expected>"} so '
+            "the replanner adapts using live DOM (never click an unrelated link).\n"
+            if allow_mismatch_fail
+            else ""
+        )
+        ctx_lines: list[str] = []
+        if task_text.strip():
+            ctx_lines.append(f"Overall user goal: {task_text.strip()}")
+        if recent_history.strip():
+            ctx_lines.append(f"Recent completed actions:\n{recent_history.strip()}")
+        if last_alerts:
+            ctx_lines.append(f"UI alerts/toasts from last action: {list(last_alerts)}")
+        ctx_block = ("\n".join(ctx_lines) + "\n\n") if ctx_lines else ""
         prompt = (
             "You are choosing the single best Action DSL v1 JSON object for this step.\n"
             f"Active body: {self._active_body}\n"
+            f"{ctx_block}"
             f"Step goal: {step.description}\n\n"
             f"Current UI elements:\n{rendered.text}\n\n"
             "Selection Rules:\n"
@@ -986,6 +1047,7 @@ class MultiBodyRuntime:
             "(even if its label names the category rather than the specific value).\n"
             f"{done_rule}"
             f"{ask_rule}"
+            f"{mismatch_rule}"
             "Return ONLY a JSON object, for example:\n"
             '  {"verb": "type", "n": 3, "text": "...", "press_enter": true}\n'
             '  {"verb": "click", "n": 4}\n'
@@ -1276,8 +1338,11 @@ def _build_action_for_node(
     if node.tool == "browser.navigate":
         url = str(resolved_args["url"])
         parsed = urlparse(url)
-        host = parsed.netloc.lower().removeprefix("www.")
-        return (NavigateAction(url=url), UrlContainsSpec(substring=host) if host else None)
+        target_sub = parsed.netloc.lower().removeprefix("www.") or parsed.path.rsplit("/", 1)[-1]
+        return (
+            NavigateAction(url=url),
+            UrlContainsSpec(substring=target_sub) if target_sub else None,
+        )
     if node.tool == "browser.scroll":
         raw_dir = str(resolved_args.get("direction", "down")).lower()
         direction: ScrollDirection = (
@@ -1342,16 +1407,30 @@ def _verify_live_step(
             kind="value_read_back",
             reason=f"select option verification failed or unavailable: {result.output!r}",
         )
-    if (
-        isinstance(action_obj, ClickAction)
-        and isinstance(result.output, dict)
-        and result.output.get("navigated") is True
-    ):
-        return VerificationResult(
-            passed=True,
-            kind="url_changed",
-            reason=f"click navigated to {result.output.get('url')}",
-        )
+    if isinstance(action_obj, ClickAction) and isinstance(result.output, dict):
+        if result.output.get("navigated") is True:
+            return VerificationResult(
+                passed=True,
+                kind="url_changed",
+                reason=f"click navigated to {result.output.get('url')}",
+            )
+        if result.output.get("state_changed") is True:
+            return VerificationResult(
+                passed=True,
+                kind="element_state",
+                reason=(
+                    f"click updated UI state (checked={result.output.get('checked')}, "
+                    f"expanded={result.output.get('expanded')}, "
+                    f"dialog_changed={result.output.get('dialog_changed')})"
+                ),
+            )
+        new_alerts = result.output.get("new_alerts") or []
+        if new_alerts:
+            return VerificationResult(
+                passed=True,
+                kind="element_state",
+                reason=f"click surfaced alert: {new_alerts[0]!r}",
+            )
     if action_obj is not None:
         return VerificationResult(
             passed=not require_postcondition,
@@ -1408,7 +1487,7 @@ async def execute_live_dag(
     trajectory_store: TrajectoryStore | None = None,
     on_trajectory: TrajectoryHook | None = None,
     allow_replan: bool = True,
-    max_replan_attempts: int = 1,
+    max_replan_attempts: int = 2,
     backoff_base_s: float = 0.2,
     max_retries: int = 2,
 ) -> LiveDagReport:
@@ -1515,11 +1594,32 @@ async def execute_live_dag(
     )
     completed: list[int] = []
     completed_node_ids: set[str] = set()
+    completed_actions: list[str] = []
+    last_alerts: tuple[str, ...] = ()
     final_output: Any = None
     last_verified: int | None = None
     next_step_idx = 0
     cursor = 0
     replan_attempts = 0
+
+    def _history_text() -> str:
+        return "\n".join(completed_actions[-MAX_HISTORY_LINES:])
+
+    def _note_action(
+        s_idx: int,
+        label: str,
+        res: ResultEnvelope | None,
+        *,
+        sensitive: bool = False,
+    ) -> None:
+        safe_lbl = f"{label} [REDACTED]" if sensitive else label
+        extra = ""
+        if res is not None and isinstance(res.output, dict):
+            if res.output.get("navigated") and res.output.get("url"):
+                extra = f" -> {res.output['url']}"
+            elif res.output.get("new_alerts"):
+                extra = f" | alert={res.output['new_alerts'][0]!r}"
+        completed_actions.append(f"s{s_idx}: {safe_lbl}{extra}")
 
     def _finish_report(status: RunStatus, reason: str) -> LiveDagReport:
         _mirror_new_llm_calls(step_index=max(0, next_step_idx - 1))
@@ -1560,6 +1660,10 @@ async def execute_live_dag(
         failed_node: DagNode,
         step_idx: int,
         fail_reason: str,
+        *,
+        current_url: str | None = None,
+        compact_state: str = "",
+        alerts: tuple[str, ...] = (),
     ) -> DagPlan | None:
         nonlocal replan_attempts
         if not allow_replan or runtime.router is None or replan_attempts >= max_replan_attempts:
@@ -1574,6 +1678,10 @@ async def execute_live_dag(
                 failed_node_id=failed_node.id,
                 failure_reason=fail_reason,
                 completed_node_ids=frozenset(completed_node_ids),
+                current_url=current_url,
+                compact_state=compact_state,
+                completed_summary=_history_text(),
+                new_alerts=alerts,
                 request_id=f"{run_id}-replan-s{step_idx}",
             )
         except (PlanValidationError, PoolError, KeyError) as replan_exc:
@@ -1629,11 +1737,17 @@ async def execute_live_dag(
         decided_target_elem: ElementRecord | None = None
         can_skip_unmatched = not spec.irreversible and node.tool in _UNMATCHABLE_SKIP_TOOLS
 
+        hint_str = f"{node.description} {current_dag.task}".strip()
+        can_replan_now = (
+            allow_replan and runtime.router is not None and replan_attempts < max_replan_attempts
+        )
         if is_gui_or_fs:
             if node.tool != "fs.delete":
                 raw_state = await runtime.perceive()
                 rendered = render_compact_state(
-                    raw_state, max_tokens=runtime.decide_compact_tokens
+                    raw_state,
+                    max_tokens=runtime.decide_compact_tokens,
+                    query_hint=hint_str,
                 )
                 compact_text = rendered.text
                 raw_url = raw_state.url
@@ -1652,11 +1766,41 @@ async def execute_live_dag(
                     gate_kind=spec.default_gate,
                 )
                 dec = await _decide_action_with_target(
-                    runtime, pstep, rendered, raw_url, allow_done=can_skip_unmatched
+                    runtime,
+                    pstep,
+                    rendered,
+                    raw_url,
+                    allow_done=can_skip_unmatched,
+                    task_text=current_dag.task,
+                    recent_history=_history_text(),
+                    last_alerts=last_alerts,
+                    allow_mismatch_fail=can_replan_now,
                 )
                 action_obj = dec.action
                 decided_target_adapter_n = dec.target_adapter_n
                 decided_target_elem = dec.target_element
+            if isinstance(action_obj, FailAction):
+                _mirror_new_llm_calls(step_idx)
+                loop.machine.transition("VERIFYING")
+                replanned = await _run_branch_replan(
+                    node,
+                    step_idx,
+                    action_obj.reason,
+                    current_url=raw_url,
+                    compact_state=compact_text,
+                    alerts=last_alerts,
+                )
+                if replanned is not None:
+                    current_dag = replanned
+                    ordered = topological_order(current_dag, registry)
+                    cursor = 0
+                    loop.machine.transition("VALIDATING")
+                    loop.machine.transition("EXECUTING")
+                    continue
+                return _finish_report(
+                    "FAILED",
+                    f"Step {step_idx} ({node.tool}) mismatch: {action_obj.reason}",
+                )
             if isinstance(action_obj, DoneAction):
                 _mirror_new_llm_calls(step_idx)
                 logger.info(
@@ -1720,6 +1864,7 @@ async def execute_live_dag(
                 is_gui_or_fs=True,
                 on_after_attempt=_ask_after_cb,
                 gate_sensitive=is_sensitive,
+                gate_prompt_purpose="input",
             )
             if ask_outcome.status == "HALTED":
                 return ("HALTED", ask_outcome.error or "Kill switch triggered", None, None, None)
@@ -1771,9 +1916,21 @@ async def execute_live_dag(
             ai_prefix_sp = f"{_AI_DRAFT_PREFIX} "
             raw_clean = raw_answer.strip()
             raw_low = raw_clean.lower()
+            if (
+                not is_sensitive
+                and target_elem is None
+                and raw_low.startswith(ai_prefix_sp)
+            ):
+                # On open steering/navigation prompts, strip '/ai ' and steer the agent directly.
+                raw_answer = raw_clean[len(ai_prefix_sp) :].strip()
+                outputs[f"user_input_s{ask_step_idx}"] = raw_answer
+                raw_clean = raw_answer
+                raw_low = raw_clean.lower()
+
             enters_draft_loop = (
                 not is_sensitive
-                and (target_elem is None or target_elem.role in ("input", "textarea"))
+                and target_elem is not None
+                and target_elem.role in ("input", "textarea")
                 and (
                     raw_low.startswith(ai_prefix_sp)
                     or raw_low in (_EDIT_DRAFT_CMD, _UNDO_DRAFT_CMD)
@@ -1887,6 +2044,7 @@ async def execute_live_dag(
                         prior_completed=tuple(completed),
                         is_gui_or_fs=True,
                         gate_sensitive=False,
+                        gate_prompt_purpose="draft_confirm",
                     )
                     if confirm_outcome.status == "HALTED":
                         return (
@@ -2041,63 +2199,120 @@ async def execute_live_dag(
             return (None, None, fill_outcome.result, fill_outcome.action, None)
 
         if isinstance(action_obj, AskUserAction):
-            ask_sens = (
-                decided_target_elem.is_password if decided_target_elem is not None else False
-            )
-            term_status, term_err, ask_res, _ask_act, open_ans = await _run_ask_and_act(
-                action_obj,
-                cur_node=node,
-                ask_step_idx=step_idx,
-                target_adapter_n=decided_target_adapter_n,
-                target_elem=decided_target_elem,
-                cur_compact=compact_text,
-                cur_rendered=rendered,
-                is_sensitive=ask_sens,
-                fill_desc=node.description or node.tool,
-            )
-            if term_status is not None:
-                return _finish_report(term_status, term_err or "ask_user failed")
-            if decided_target_elem is not None and decided_target_adapter_n is not None:
-                completed_node_ids.add(node.id)
-                if ask_res is not None:
-                    final_output = ask_res.output
-                    if node.output is not None:
-                        outputs[node.output] = ask_res.output
-                cursor += 1
-                continue
-            if pstep is None:
+            cur_ask: AskUserAction = action_obj
+            cur_tn = decided_target_adapter_n
+            cur_te = decided_target_elem
+            cur_ask_si = step_idx
+            qa_notes: list[str] = []
+            handled_ask = False
+            for _turn in range(MAX_ASK_USER_TURNS):
+                ask_sens = cur_te.is_password if cur_te is not None else False
+                term_status, term_err, ask_res, _ask_act, open_ans = await _run_ask_and_act(
+                    cur_ask,
+                    cur_node=node,
+                    ask_step_idx=cur_ask_si,
+                    target_adapter_n=cur_tn,
+                    target_elem=cur_te,
+                    cur_compact=compact_text,
+                    cur_rendered=rendered,
+                    is_sensitive=ask_sens,
+                    fill_desc=node.description or node.tool,
+                )
+                if term_status is not None:
+                    return _finish_report(term_status, term_err or "ask_user failed")
+                if cur_te is not None and cur_tn is not None:
+                    completed_node_ids.add(node.id)
+                    _note_action(cur_ask_si, f"{node.tool} (operator input)", ask_res)
+                    if ask_res is not None:
+                        final_output = ask_res.output
+                        if node.output is not None:
+                            outputs[node.output] = ask_res.output
+                    handled_ask = True
+                    break
+                if pstep is None:
+                    return _finish_report(
+                        "FAILED",
+                        f"Step {cur_ask_si} emitted ask_user without target_n or step context.",
+                    )
+                qa_notes.append(str(open_ans))
+                re_step = pstep.model_copy(
+                    update={
+                        "description": (
+                            f"{pstep.description} "
+                            f"(operator guidance: {'; '.join(qa_notes)})"
+                        )
+                    }
+                )
+                re_dec = await _decide_action_with_target(
+                    runtime,
+                    re_step,
+                    rendered,
+                    raw_url,
+                    allow_done=True,
+                    task_text=current_dag.task,
+                    recent_history=_history_text(),
+                    last_alerts=last_alerts,
+                    allow_mismatch_fail=can_replan_now,
+                )
+                if isinstance(re_dec.action, DoneAction):
+                    _mirror_new_llm_calls(cur_ask_si)
+                    logger.info(
+                        "Skipping step %d (%s) per operator guidance: %s",
+                        cur_ask_si,
+                        node.tool,
+                        re_dec.action.summary,
+                    )
+                    completed_node_ids.add(node.id)
+                    handled_ask = True
+                    break
+                if isinstance(re_dec.action, AskUserAction):
+                    cur_ask = re_dec.action
+                    cur_tn = re_dec.target_adapter_n
+                    cur_te = re_dec.target_element
+                    cur_ask_si = next_step_idx
+                    next_step_idx += 1
+                    continue
+                if isinstance(re_dec.action, FailAction):
+                    _mirror_new_llm_calls(cur_ask_si)
+                    if loop.machine.state != "VERIFYING":
+                        loop.machine.transition("VERIFYING")
+                    replanned = await _run_branch_replan(
+                        node,
+                        cur_ask_si,
+                        re_dec.action.reason,
+                        current_url=raw_url,
+                        compact_state=compact_text,
+                        alerts=last_alerts,
+                    )
+                    if replanned is not None:
+                        current_dag = replanned
+                        ordered = topological_order(current_dag, registry)
+                        cursor = 0
+                        loop.machine.transition("VALIDATING")
+                        loop.machine.transition("EXECUTING")
+                        handled_ask = True
+                        break
+                    return _finish_report(
+                        "FAILED",
+                        f"Step {cur_ask_si} ({node.tool}) mismatch: {re_dec.action.reason}",
+                    )
+                action_obj = re_dec.action
+                intended_json = action_obj.model_dump_json()
+                step_idx = next_step_idx
+                next_step_idx += 1
+                if loop.machine.state == "VERIFYING":
+                    loop.machine.transition("EXECUTING")
+                break
+            else:
                 return _finish_report(
                     "FAILED",
-                    f"Step {step_idx} emitted ask_user without target_n or step context.",
+                    f"Step {step_idx} exceeded {MAX_ASK_USER_TURNS} ask_user turns.",
                 )
-            re_step = pstep.model_copy(
-                update={"description": f"{pstep.description} (operator answered: {open_ans})"}
-            )
-            re_dec = await _decide_action_with_target(
-                runtime, re_step, rendered, raw_url, allow_done=can_skip_unmatched
-            )
-            if isinstance(re_dec.action, DoneAction):
-                _mirror_new_llm_calls(step_idx)
-                logger.info(
-                    "Skipping unmatched step %d (%s) after ask_user: %s",
-                    step_idx,
-                    node.tool,
-                    re_dec.action.summary,
-                )
-                completed_node_ids.add(node.id)
+            if handled_ask:
+                if loop.machine.state == "EXECUTING" and node.id not in completed_node_ids:
+                    continue
                 cursor += 1
                 continue
-            if isinstance(re_dec.action, AskUserAction):
-                return _finish_report(
-                    "FAILED",
-                    f"Step {step_idx} repeatedly emitted ask_user without acting.",
-                )
-            action_obj = re_dec.action
-            intended_json = action_obj.model_dump_json()
-            step_idx = next_step_idx
-            next_step_idx += 1
-            if loop.machine.state == "VERIFYING":
-                loop.machine.transition("EXECUTING")
 
         is_submit_action = (
             is_gui_or_fs
@@ -2111,7 +2326,150 @@ async def execute_live_dag(
             if missing:
                 guard_ran = False
                 asked_keys: set[tuple[str, str, str | None]] = set()
+                batched_skip = False
                 while missing:
+                    # Batch 2+ unfilled non-sensitive text fields into one clean G3 prompt.
+                    text_missing = [
+                        item
+                        for item in missing
+                        if item[2].role in ("input", "textarea")
+                        and not item[2].is_password
+                        and (item[2].role, item[2].label, item[2].automation_id) not in asked_keys
+                    ][:MAX_BATCH_FIELDS_PER_PROMPT]
+                    if not batched_skip and len(text_missing) >= 2:
+                        batch_items: list[tuple[int, int, ElementRecord, str, int]] = []
+                        lines = [
+                            f"{len(text_missing)} required fields are empty. "
+                            "Enter values as '1=..., 2=...' (type 'one' to fill one-by-one "
+                            "with /ai drafting, or 'x' to abort):"
+                        ]
+                        for b_idx, (bc_n, ba_n, b_elem) in enumerate(text_missing, start=1):
+                            b_lbl = (
+                                b_elem.label
+                                or b_elem.attributes.get("ctx")
+                                or f"{b_elem.role} [{bc_n}]"
+                            )
+                            lines.append(f"  {b_idx}. {b_lbl}")
+                            if not guard_ran:
+                                b_si = step_idx
+                                guard_ran = True
+                            else:
+                                b_si = next_step_idx
+                                next_step_idx += 1
+                            batch_items.append((bc_n, ba_n, b_elem, b_lbl, b_si))
+                        batch_si = batch_items[0][4]
+                        batch_q = "\n".join(lines)
+                        if loop.machine.state == "VERIFYING":
+                            loop.machine.transition("EXECUTING")
+
+                        async def _noop_batch_act(_act: Action | None) -> ResultEnvelope:
+                            raise RuntimeError("batched ask_user handled in KernelLoop")
+
+                        batch_out = await loop.execute_step(
+                            run_id=run_id,
+                            step_index=batch_si,
+                            description=batch_q,
+                            compact_state=compact_text,
+                            action=AskUserAction(question=batch_q),
+                            intended_action_json=AskUserAction(question=batch_q).model_dump_json(),
+                            act_fn=_noop_batch_act,
+                            expect=None,
+                            irreversible=False,
+                            gate_kind="G3",
+                            prior_completed=tuple(completed),
+                            is_gui_or_fs=True,
+                            gate_sensitive=False,
+                            gate_prompt_purpose="input",
+                        )
+                        if batch_out.status == "HALTED":
+                            return _finish_report("HALTED", batch_out.error or "halted")
+                        if batch_out.status == "ABORTED":
+                            return _finish_report("ABORTED", batch_out.error or "aborted")
+                        if batch_out.status != "VERIFIED":
+                            return _finish_report("FAILED", batch_out.error or "batch failed")
+                        completed.append(batch_si)
+                        last_verified = batch_si
+                        b_dict = (
+                            batch_out.result.output
+                            if (
+                                batch_out.result is not None
+                                and isinstance(batch_out.result.output, dict)
+                            )
+                            else {}
+                        )
+                        b_raw = str(b_dict.get("answer", "")).strip()
+                        if b_raw.lower() == "one":
+                            batched_skip = True
+                            continue
+                        b_parsed = _parse_batched_field_answers(b_raw, len(batch_items))
+                        if not b_parsed:
+                            batched_skip = True
+                            continue
+                        for b_idx, (_bc_n, ba_n, b_elem, b_lbl, _b_si) in enumerate(
+                            batch_items, start=1
+                        ):
+                            val_txt = b_parsed.get(b_idx)
+                            if not val_txt:
+                                continue
+                            f_si = next_step_idx
+                            next_step_idx += 1
+                            if loop.machine.state == "VERIFYING":
+                                loop.machine.transition("EXECUTING")
+                            f_act = TypeAction(n=ba_n, text=val_txt, clear=True)
+
+                            async def _b_act_cb(
+                                act_o: Action | None,
+                                _def: Action = f_act,
+                                _si: int = f_si,
+                            ) -> ResultEnvelope:
+                                return await runtime.act(act_o if act_o is not None else _def, _si)
+
+                            def _b_ver_cb(
+                                act_o: Action | None,
+                                res_o: ResultEnvelope,
+                                _n: DagNode = node,
+                            ) -> VerificationResult:
+                                return _verify_live_step(
+                                    _n, act_o, res_o, require_postcondition=require_postcondition
+                                )
+
+                            f_out = await loop.execute_step(
+                                run_id=run_id,
+                                step_index=f_si,
+                                description=f"Fill required field {b_lbl}",
+                                compact_state=compact_text,
+                                action=f_act,
+                                intended_action_json=f_act.model_dump_json(),
+                                act_fn=_b_act_cb,
+                                expect=None,
+                                irreversible=False,
+                                gate_kind=None,
+                                max_retries=max_retries,
+                                prior_completed=tuple(completed),
+                                verify_fallback=_b_ver_cb,
+                                is_gui_or_fs=True,
+                                is_sensitive_action=lambda _a: False,
+                            )
+                            if f_out.status != "VERIFIED":
+                                return _finish_report(
+                                    "FAILED",
+                                    f"Step {f_si} (batch fill {b_lbl}) failed: {f_out.error}",
+                                )
+                            completed.append(f_si)
+                            last_verified = f_si
+                            asked_keys.add((b_elem.role, b_elem.label, b_elem.automation_id))
+                            draft_session.record_accepted(b_lbl, val_txt)
+                        batched_skip = True
+                        raw_state = await runtime.perceive()
+                        rendered = render_compact_state(
+                            raw_state,
+                            max_tokens=runtime.decide_compact_tokens,
+                            query_hint=hint_str,
+                        )
+                        compact_text = rendered.text
+                        raw_url = raw_state.url
+                        missing = _find_missing_required_fields(rendered)
+                        continue
                     next_missing = next(
                         (
                             item
@@ -2125,7 +2483,11 @@ async def execute_live_dag(
                         break
                     c_n, a_n, elem = next_missing
                     asked_keys.add((elem.role, elem.label, elem.automation_id))
-                    lbl = elem.label or f"{elem.role} [{c_n}]"
+                    lbl = (
+                        elem.label
+                        or elem.attributes.get("ctx")
+                        or f"{elem.role} [{c_n}]"
+                    )
                     if not guard_ran:
                         cur_guard_si = step_idx
                         guard_ran = True
@@ -2329,9 +2691,14 @@ async def execute_live_dag(
             _hops: tuple[LadderHop, ...],
             _n: DagNode = node,
             _si: int = step_idx,
+            _u: str | None = raw_url,
+            _c: str = compact_text,
+            _a: tuple[str, ...] = last_alerts,
         ) -> bool:
             nonlocal replanned_dag
-            replanned_dag = await _run_branch_replan(_n, _si, ver_res.reason)
+            replanned_dag = await _run_branch_replan(
+                _n, _si, ver_res.reason, current_url=_u, compact_state=_c, alerts=_a
+            )
             return replanned_dag is not None
 
         def _pre_verify_cb(
@@ -2420,6 +2787,20 @@ async def execute_live_dag(
         last_result = outcome.result
         last_action = outcome.action
         last_rendered = rendered
+        if last_result is not None and isinstance(last_result.output, dict):
+            raw_new_alerts = last_result.output.get("new_alerts") or ()
+            last_alerts = tuple(str(a) for a in raw_new_alerts if a)
+        else:
+            last_alerts = ()
+        _is_pw = (
+            last_action is not None and _targets_password_element(last_rendered, last_action)
+        )
+        _note_action(
+            step_idx,
+            f"{node.tool} ({last_action.verb if last_action is not None else 'tool'})",
+            last_result,
+            sensitive=_is_pw,
+        )
 
         # LIVE-01 Layer 2: collapsed control clicks run bounded follow-ups via KernelLoop.
         triggered_replan = False
