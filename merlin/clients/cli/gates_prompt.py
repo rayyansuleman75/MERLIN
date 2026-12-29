@@ -12,6 +12,9 @@ from typing import TextIO
 from merlin.core.dsl import DslParseError, parse_action
 from merlin.core.gates import GateDecision, GateQueue, GateRequest
 
+_AI_DRAFT_PREFIX = "/ai"
+_UNDO_DRAFT_CMD = "/prev"
+_EDIT_DRAFT_CMD = "/edit"
 _BINARY_OPTION_PAIRS: frozenset[frozenset[str]] = frozenset(
     {
         frozenset({"yes", "no"}),
@@ -140,7 +143,8 @@ def prompt_gate_decision_sync(
                     )
                 elif not cands:
                     prompt_label = (
-                        "Enter answer, '/ai <instruction>' to draft, or 'x' abort: "
+                        f"Enter answer, '{_AI_DRAFT_PREFIX} <msg>', '{_EDIT_DRAFT_CMD}', "
+                        f"'{_UNDO_DRAFT_CMD}', or 'x' abort: "
                     )
                 else:
                     prompt_label = "Enter clarification answer (or 'x' abort): "
@@ -173,14 +177,24 @@ def prompt_gate_decision_sync(
                 out.flush()
                 continue
             if pick:
-                if is_sensitive and pick.lower().startswith("/ai"):
-                    out.write("AI draft is disabled on sensitive/password fields (SEC-1).\n")
+                pick_low = pick.lower()
+                if is_sensitive and (
+                    pick_low.startswith(_AI_DRAFT_PREFIX)
+                    or pick_low in (_EDIT_DRAFT_CMD, _UNDO_DRAFT_CMD)
+                ):
+                    out.write(
+                        "AI draft and external editing are disabled on sensitive fields (SEC-1).\n"
+                    )
                     out.flush()
                     continue
-                if not has_paths and not cands and not is_sensitive and pick.lower() == "/ai":
+                if (
+                    not has_paths
+                    and not cands
+                    and not is_sensitive
+                    and pick.lower() == _AI_DRAFT_PREFIX
+                ):
                     out.write(
-                        "Provide an instruction after '/ai ', e.g. "
-                        "'/ai write a 3-sentence summary from the current task'.\n"
+                        f"Provide an instruction after '{_AI_DRAFT_PREFIX} '.\n"
                     )
                     out.flush()
                     continue

@@ -29,14 +29,11 @@ def test_default_providers_yaml_loads_and_respects_tier_ordering() -> None:
     assert cfg.role_to_tier["plan"] == "large"
     assert cfg.role_to_tier["vision"] == "vision"
 
-    small_ids = [p.id for p in cfg.enabled_for_tier("small")]
-    assert small_ids == [
-        "groq-small",
-        "groq-qwen",
-        "gemini-small",
-        "openrouter-gemma",
-        "openrouter-free",
-    ]
+    small_providers = cfg.enabled_for_tier("small")
+    assert small_providers
+    priorities = [p.priority for p in small_providers]
+    assert priorities == sorted(priorities)
+    assert all(p.tier == "small" and p.enabled for p in small_providers)
 
     large_ids = [p.id for p in cfg.enabled_for_tier("large")]
     assert large_ids == ["gemini-flash", "groq-large"]

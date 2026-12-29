@@ -5,7 +5,11 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import re
+import shlex
+import subprocess
+import tempfile
 import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
@@ -34,13 +38,7 @@ from merlin.adapters.perception.escalation import (
 )
 from merlin.adapters.perception.profiles import PerceptionMode, TreeQuality
 from merlin.adapters.perception.uia import UiaDesktopManager
-from merlin.adapters.tools.executors import (
-    NotifyFn,
-    SearchFn,
-    ToolFn,
-    build_default_tool_executors,
-    llm_summarize,
-)
+from merlin.adapters.tools.executors import NotifyFn, SearchFn, ToolFn, build_default_tool_executors
 from merlin.core.audit import ArtifactStore, AuditStore
 from merlin.core.compact import (
     CompactPageState,
@@ -54,6 +52,7 @@ from merlin.core.dsl import (
     ActionDispatcher,
     AskUserAction,
     ClickAction,
+    DoneAction,
     FsAction,
     GateKind,
     LaunchAction,
@@ -132,6 +131,29 @@ def resolve_adapter_element_id(rendered: RenderedCompactState, action_n: int) ->
 _FILTER_GOAL_RE = re.compile(r"\b(?:filter|facet|narrow)\b", re.IGNORECASE)
 _SUBMIT_LABEL_RE = re.compile(r"\b(?:submit|register|save|send)\b", re.IGNORECASE)
 _COMPACT_ID_PREFIX_RE = re.compile(r"^\[(\d+)\]\s")
+_AI_DRAFT_PREFIX = "/ai"
+_UNDO_DRAFT_CMD = "/prev"
+_EDIT_DRAFT_CMD = "/edit"
+_DEFAULT_WIN_EDITOR = "notepad"  # Explicit OS fallback when VISUAL/EDITOR env vars are unset.
+_UNMATCHABLE_SKIP_TOOLS: frozenset[str] = frozenset(
+    {"browser.type", "browser.select", "uia.type"}
+)
+_ACCEPT_DRAFT_TOKENS: frozenset[str] = frozenset({"use", "yes", "y", "ok", "accept"})
+_DECLINE_TOGGLE_TOKENS: frozenset[str] = frozenset(
+    {
+        "no",
+        "n",
+        "false",
+        "0",
+        "skip",
+        "uncheck",
+        "unchecked",
+        "off",
+        "disable",
+        "disabled",
+        "decline",
+    }
+)
 
 
 def _clicked_was_collapsed(rendered: RenderedCompactState, action_obj: Action) -> bool:
@@ -275,6 +297,206 @@ def _find_equivalent_element_id(
         ):
             matches.append(resolve_adapter_element_id(rendered, compact_n))
     return matches[0] if len(matches) == 1 else None
+
+
+async def _try_infer_required_field_from_task(
+    router: ModelRouter,
+    *,
+    task_text: str,
+    elem: ElementRecord,
+    compact_state: str,
+    request_id: str,
+    max_tokens: int,
+) -> str | None:
+    """Infer an empty required field ONLY when unambiguously stated in task_text."""
+    if elem.is_password or elem.role in ("checkbox", "radio") or not task_text.strip():
+        return None
+    opts_line = f"Valid options: {list(elem.options)}\n" if elem.role == "select" else ""
+    prompt = (
+        f"Original user task:\n{task_text}\n\n"
+        f"Current page state (secrets masked):\n{compact_state}\n\n"
+        f"Unfilled required field: role={elem.role!r}, label={elem.label!r}\n"
+        f"{opts_line}\n"
+        "Rules:\n"
+        '1. Return JSON {"value": "..."} ONLY when the task explicitly and unambiguously '
+        "provides the value for THIS field (semantic equivalents allowed).\n"
+        "2. For a <select>, the value MUST match one item in Valid options; if multiple "
+        'options fit, return {"value": null}.\n'
+        "3. Do NOT repurpose unrelated facts or counts for a different field type, and never "
+        'invent missing values. If missing or ambiguous, return {"value": null}.'
+    )
+    req = ChatRequest(
+        messages=(
+            ChatMessage(
+                role="system",
+                content='Return ONLY JSON {"value": string | null}. Never guess.',
+            ),
+            ChatMessage(role="user", content=prompt),
+        ),
+        role="extract",
+        request_id=request_id,
+        json_mode=True,
+        max_tokens=max_tokens,
+    )
+    try:
+        raw, _ = await chat_json(router, req)
+    except (PoolError, ValueError) as exc:
+        logger.warning("Pre-submit field inference skipped (%s: %s)", type(exc).__name__, exc)
+        return None
+    val = raw.get("value") if isinstance(raw, dict) else None
+    if not isinstance(val, str):
+        return None
+    cleaned = val.strip()
+    if not cleaned:
+        return None
+    if elem.role == "select":
+        return next(
+            (opt for opt in elem.options if opt.strip().lower() == cleaned.lower()),
+            None,
+        )
+    return cleaned
+
+
+class _DraftSession:
+    """In-memory per-run conversational context for /ai drafting (never persisted)."""
+
+    def __init__(self, *, task_text: str, max_history_turns: int) -> None:
+        self.task_text = task_text
+        self.max_history_turns = max(1, max_history_turns)
+        self.accepted_fields: dict[str, str] = {}
+        self.field_histories: dict[str, list[str]] = {}
+        self.chat_turns: list[tuple[str, str]] = []
+
+    def record_accepted(self, label: str, value: str) -> None:
+        clean_lbl = label.strip()
+        if clean_lbl and value.strip():
+            self.accepted_fields[clean_lbl] = value
+
+    def push_draft(self, field_key: str, instruction: str, draft: str) -> None:
+        hist = self.field_histories.setdefault(field_key, [])
+        if not hist or hist[-1] != draft:
+            hist.append(draft)
+        self.chat_turns.append((f"[{field_key}] {instruction}", draft))
+        if len(self.chat_turns) > self.max_history_turns:
+            self.chat_turns = self.chat_turns[-self.max_history_turns :]
+
+    def pop_previous_draft(self, field_key: str) -> str | None:
+        hist = self.field_histories.get(field_key, [])
+        if len(hist) < 2:
+            return None
+        hist.pop()
+        return hist[-1]
+
+    def can_undo(self, field_key: str) -> bool:
+        return len(self.field_histories.get(field_key, [])) >= 2
+
+    def current_draft(self, field_key: str) -> str:
+        hist = self.field_histories.get(field_key, [])
+        return hist[-1] if hist else ""
+
+    def format_accepted_fields(self) -> str:
+        if not self.accepted_fields:
+            return "(none yet)"
+        return "\n".join(f"- {k}: {v}" for k, v in self.accepted_fields.items())
+
+    def format_chat_history(self) -> str:
+        if not self.chat_turns:
+            return "(none yet)"
+        lines: list[str] = []
+        for idx, (inst, reply) in enumerate(self.chat_turns, start=1):
+            lines.append(f"Turn {idx} User: {inst}\nTurn {idx} Draft: {reply}")
+        return "\n".join(lines)
+
+
+def _edit_text_in_external_editor_sync(initial_text: str) -> str:
+    """Write initial_text to a temporary file, launch VISUAL/EDITOR/notepad, and clean up."""
+    raw_cmd = (os.getenv("VISUAL") or os.getenv("EDITOR") or "").strip()
+    if raw_cmd:
+        cmd_parts = [
+            part.strip('"')
+            for part in shlex.split(raw_cmd, posix=(os.name != "nt"))
+            if part.strip('"')
+        ]
+    else:
+        cmd_parts = [_DEFAULT_WIN_EDITOR]
+    fd, tmp_name = tempfile.mkstemp(prefix="merlin_draft_", suffix=".txt")
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(initial_text)
+        subprocess.run([*cmd_parts, str(tmp_path)], check=True)
+        return tmp_path.read_text(encoding="utf-8").strip()
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+
+async def _draft_field_text(
+    router: ModelRouter,
+    *,
+    field_desc: str,
+    instruction: str,
+    session: _DraftSession,
+    compact_state: str,
+    previous_draft: str,
+    request_id: str,
+    max_tokens: int,
+    temperature: float,
+) -> tuple[str, str | None, str | None]:
+    """Context-aware writer returning (draft, note, error); keeps warnings out of draft."""
+    sys_prompt = (
+        "You are a sharp, context-aware writing assistant helping an operator fill a field.\n"
+        'Return ONLY JSON: {"draft": "<ready-to-submit text or empty>", '
+        '"note": "<short discrepancy/missing-info warning or null>"}.\n'
+        "Rules:\n"
+        "1. Write crisp, natural, concrete prose tailored to the field and requested tone "
+        "(avoid robotic meta-talk, navigation commands, URLs/paths unless asked, and empty "
+        "cliche buzzwords).\n"
+        "2. When Previous draft is given, perform a SURGICAL edit: change ONLY what the "
+        "operator asked and preserve all untouched items, names, and details intact unless "
+        "told to rewrite from scratch.\n"
+        "3. Fact check against Original task + Filled fields + Session history: do NOT "
+        "fabricate unrequested degrees, employers, dates, years of experience, or extra "
+        "item details.\n"
+        "4. For direct identifier/contact fields (phone, email, URL, ID), NEVER invent a "
+        'placeholder if missing — set "draft" to "" and state what is missing in "note".\n'
+        "5. If the instruction conflicts with known context (different counts, names, or "
+        'claims), state the mismatch clearly in "note" while still honoring the explicit '
+        'instruction in "draft". Otherwise set "note" to null.'
+    )
+    prev_block = f"\n\nPrevious draft:\n{previous_draft}" if previous_draft else ""
+    user_prompt = (
+        f"Target field: {field_desc}\n"
+        f"Operator instruction: {instruction}\n\n"
+        f"Original task:\n{session.task_text}\n\n"
+        f"Full filled non-sensitive fields so far:\n{session.format_accepted_fields()}\n\n"
+        f"Recent session chat history:\n{session.format_chat_history()}\n\n"
+        f"Current page compact state (secrets masked):\n{compact_state}"
+        f"{prev_block}"
+    )
+    req = ChatRequest(
+        messages=(
+            ChatMessage(role="system", content=sys_prompt),
+            ChatMessage(role="user", content=user_prompt),
+        ),
+        role="long_context",
+        request_id=request_id,
+        json_mode=True,
+        max_tokens=max_tokens,
+        temperature=temperature,
+    )
+    try:
+        raw, _ = await chat_json(router, req)
+    except (PoolError, ValueError, RuntimeError) as exc:
+        return ("", None, f"{type(exc).__name__}: {exc}")
+    if not isinstance(raw, dict):
+        return ("", None, "model returned non-object JSON")
+    raw_draft = raw.get("draft")
+    draft = raw_draft.strip() if isinstance(raw_draft, str) else ""
+    raw_note = raw.get("note")
+    note = raw_note.strip() if isinstance(raw_note, str) and raw_note.strip() else None
+    if not draft and not note:
+        return ("", None, "empty draft output")
+    return (draft, note, None)
 
 
 async def _decide_action_with_target(
@@ -490,6 +712,10 @@ class MultiBodyRuntime:
         on_download: Callable[[dict[str, Any]], None] | None = None,
         decide_compact_tokens: int = 3000,
         decide_max_tokens: int = 1024,
+        infer_max_tokens: int = 256,
+        draft_max_tokens: int = 768,
+        draft_temperature: float = 0.45,
+        draft_max_history_turns: int = 6,
     ) -> None:
         self._artifact_store = artifact_store if artifact_store is not None else ArtifactStore()
         self._run_id = run_id
@@ -527,6 +753,10 @@ class MultiBodyRuntime:
         self._step_counter = 0
         self._decide_compact_tokens = decide_compact_tokens
         self._decide_max_tokens = decide_max_tokens
+        self._infer_max_tokens = infer_max_tokens
+        self._draft_max_tokens = draft_max_tokens
+        self._draft_temperature = draft_temperature
+        self._draft_max_history_turns = draft_max_history_turns
 
         self._web_dispatcher = ActionDispatcher()
         register_web_executors(self._web_dispatcher, self._web)
@@ -560,6 +790,22 @@ class MultiBodyRuntime:
     @property
     def decide_compact_tokens(self) -> int:
         return self._decide_compact_tokens
+
+    @property
+    def infer_max_tokens(self) -> int:
+        return self._infer_max_tokens
+
+    @property
+    def draft_max_tokens(self) -> int:
+        return self._draft_max_tokens
+
+    @property
+    def draft_temperature(self) -> float:
+        return self._draft_temperature
+
+    @property
+    def draft_max_history_turns(self) -> int:
+        return self._draft_max_history_turns
 
     @property
     def router(self) -> ModelRouter | None:
@@ -702,23 +948,21 @@ class MultiBodyRuntime:
                 "and no ModelRouter was provided."
             )
         done_rule = (
-            "7. If the step goal is already fully satisfied after the previous click "
-            "(e.g., only expanding a panel was requested), return "
+            "7. If the step goal is already satisfied OR no matching interactive control "
+            "exists on the current page, return "
             '{"verb": "done", "summary": "..."}.\n'
             if allow_done
             else ""
         )
         ask_rule = (
-            "8. For a <select> dropdown, if the task instruction expresses semantic intent "
-            "matching one of the element's options (e.g., 'lowest price' -> 'Price, low to "
-            "high'), ALWAYS emit 'select' with that exact option — NEVER emit 'ask_user'. "
-            "Only emit 'ask_user' when a required or user-specific value (e.g., name, email, "
-            "phone, password, address, or an unstated choice) has NO verbatim or semantic "
-            "match in the task instruction or prior step outputs; never invent fake personal "
-            "data. Format:\n"
-            '   {"verb": "ask_user", "question": "Please provide the <label> for <role> '
-            '[<n>].", "options": [], "target_n": <n>}\n'
-            '   (Populate "options" with the element\'s options when target is a <select>.)\n'
+            "8. For a <select> dropdown, if the task expresses clear intent matching one "
+            "option, emit 'select' with that exact option — do NOT emit 'ask_user'. Only "
+            "emit 'ask_user' when a required or user-specific value has NO literal or "
+            "semantic match in the task or prior outputs; never invent personal data. "
+            "Format:\n"
+            '   {"verb": "ask_user", "question": "Provide <label> for <role> [<n>].", '
+            '"options": [], "target_n": <n>}\n'
+            '   (Include "options" when target is a <select>.)\n'
         )
         prompt = (
             "You are choosing the single best Action DSL v1 JSON object for this step.\n"
@@ -728,7 +972,8 @@ class MultiBodyRuntime:
             "Selection Rules:\n"
             "1. Match element [n] strictly by role and label to the target field.\n"
             "2. For typing ('type'), pick an editable element (e.g., 'input', 'document', "
-            "'combobox'). NEVER type into a 'link' or 'button'.\n"
+            "'combobox'). Match field meaning, not guessed ordinal positions, and never put "
+            "unrelated facts into a field just to fill it. NEVER type into a 'link' or 'button'.\n"
             "3. For clicking ('click'), pick an interactive element (e.g., 'button', 'link', "
             "'checkbox', 'radio', 'menuitem').\n"
             "4. Use 'select' for dropdowns, 'press' for shortcuts (e.g., 'enter', 'ctrl+s'), "
@@ -1264,6 +1509,10 @@ async def execute_live_dag(
             run_cost_usd += entry.cost_usd
 
     outputs: dict[str, Any] = {}
+    draft_session = _DraftSession(
+        task_text=current_dag.task,
+        max_history_turns=runtime.draft_max_history_turns,
+    )
     completed: list[int] = []
     completed_node_ids: set[str] = set()
     final_output: Any = None
@@ -1378,6 +1627,7 @@ async def execute_live_dag(
         pstep: PlanStep | None = None
         decided_target_adapter_n: int | None = None
         decided_target_elem: ElementRecord | None = None
+        can_skip_unmatched = not spec.irreversible and node.tool in _UNMATCHABLE_SKIP_TOOLS
 
         if is_gui_or_fs:
             if node.tool != "fs.delete":
@@ -1401,17 +1651,38 @@ async def execute_live_dag(
                     irreversible=spec.irreversible,
                     gate_kind=spec.default_gate,
                 )
-                dec = await _decide_action_with_target(runtime, pstep, rendered, raw_url)
+                dec = await _decide_action_with_target(
+                    runtime, pstep, rendered, raw_url, allow_done=can_skip_unmatched
+                )
                 action_obj = dec.action
                 decided_target_adapter_n = dec.target_adapter_n
                 decided_target_elem = dec.target_element
+            if isinstance(action_obj, DoneAction):
+                _mirror_new_llm_calls(step_idx)
+                logger.info(
+                    "Skipping unmatched step %d (%s): %s",
+                    step_idx,
+                    node.tool,
+                    action_obj.summary,
+                )
+                _emit(
+                    "step_skipped",
+                    {
+                        "run_id": run_id,
+                        "step_index": step_idx,
+                        "tool": node.tool,
+                        "reason": action_obj.summary,
+                    },
+                )
+                completed_node_ids.add(node.id)
+                cursor += 1
+                continue
             intended_json = action_obj.model_dump_json()
 
         async def _run_ask_and_act(
             ask_action: AskUserAction,
             *,
             cur_node: DagNode,
-            task_text: str,
             ask_step_idx: int,
             target_adapter_n: int | None,
             target_elem: ElementRecord | None,
@@ -1497,6 +1768,181 @@ async def execute_live_dag(
                 raw_answer = str(out_dict.get("answer", ""))
                 outputs[f"user_input_s{ask_step_idx}"] = raw_answer
 
+            ai_prefix_sp = f"{_AI_DRAFT_PREFIX} "
+            raw_clean = raw_answer.strip()
+            raw_low = raw_clean.lower()
+            enters_draft_loop = (
+                not is_sensitive
+                and (target_elem is None or target_elem.role in ("input", "textarea"))
+                and (
+                    raw_low.startswith(ai_prefix_sp)
+                    or raw_low in (_EDIT_DRAFT_CMD, _UNDO_DRAFT_CMD)
+                )
+            )
+            if enters_draft_loop:
+                field_key = (
+                    target_elem.label.strip()
+                    if target_elem and target_elem.label
+                    else fill_desc
+                )
+                draft_text = draft_session.current_draft(field_key)
+                ai_inst = ""
+                pending_mode: Literal["ai", "edit", "prev"]
+                if raw_low.startswith(ai_prefix_sp):
+                    pending_mode = "ai"
+                    ai_inst = raw_clean[len(ai_prefix_sp) :].strip()
+                elif raw_low == _EDIT_DRAFT_CMD:
+                    pending_mode = "edit"
+                else:
+                    pending_mode = "prev"
+
+                async def _noop_confirm_act(_act: Action | None) -> ResultEnvelope:
+                    raise RuntimeError(
+                        "ask_user confirm must be handled inside KernelLoop.execute_step()"
+                    )
+
+                while True:
+                    draft_note: str | None = None
+                    draft_err: str | None = None
+                    if pending_mode == "ai":
+                        if runtime.router is None:
+                            draft_err = "no ModelRouter configured"
+                        else:
+                            new_draft, draft_note, draft_err = await _draft_field_text(
+                                runtime.router,
+                                field_desc=field_key,
+                                instruction=ai_inst,
+                                session=draft_session,
+                                compact_state=cur_compact,
+                                previous_draft=draft_text,
+                                request_id=f"{run_id}-draft-s{next_step_idx}",
+                                max_tokens=runtime.draft_max_tokens,
+                                temperature=runtime.draft_temperature,
+                            )
+                            _mirror_new_llm_calls(ask_step_idx)
+                            if new_draft:
+                                draft_text = new_draft
+                                draft_session.push_draft(field_key, ai_inst, draft_text)
+                            elif draft_note:
+                                draft_text = ""
+                    elif pending_mode == "edit":
+                        try:
+                            edited = await asyncio.to_thread(
+                                _edit_text_in_external_editor_sync, draft_text
+                            )
+                            if edited:
+                                draft_text = edited
+                                draft_session.push_draft(field_key, "/edit (manual)", draft_text)
+                                draft_note = "Manual edit loaded from editor."
+                            else:
+                                draft_note = "Editor closed empty; kept existing draft."
+                        except (OSError, subprocess.CalledProcessError) as exc:
+                            draft_note = f"External editor failed ({exc}); kept existing draft."
+                    else:
+                        restored = draft_session.pop_previous_draft(field_key)
+                        if restored is not None:
+                            draft_text = restored
+                            draft_note = "Restored previous draft."
+                        else:
+                            draft_note = "No earlier draft available to restore."
+
+                    confirm_si = next_step_idx
+                    next_step_idx += 1
+                    if loop.machine.state == "VERIFYING":
+                        loop.machine.transition("EXECUTING")
+
+                    note_block = f"[AI Note]: {draft_note}\n\n" if draft_note else ""
+                    undo_hint = (
+                        f", '{_UNDO_DRAFT_CMD}' to undo"
+                        if draft_session.can_undo(field_key)
+                        else ""
+                    )
+                    if draft_text:
+                        confirm_q = (
+                            f"{note_block}Proposed draft for '{field_key}':\n\n"
+                            f"{draft_text}\n\n"
+                            f"Type 'use' to accept, '{_AI_DRAFT_PREFIX} <revision>' to refine, "
+                            f"'{_EDIT_DRAFT_CMD}' in editor{undo_hint}, 'x' to abort, "
+                            "or enter replacement text:"
+                        )
+                    else:
+                        err_hint = f" ({draft_err})" if draft_err else ""
+                        confirm_q = (
+                            f"{note_block}No draft text ready{err_hint}. Enter value manually, "
+                            f"'{_AI_DRAFT_PREFIX} <instruction>', '{_EDIT_DRAFT_CMD}' in editor, "
+                            "or 'x' to abort:"
+                        )
+
+                    confirm_outcome = await loop.execute_step(
+                        run_id=run_id,
+                        step_index=confirm_si,
+                        description=confirm_q,
+                        compact_state=cur_compact,
+                        action=AskUserAction(question=confirm_q),
+                        intended_action_json=AskUserAction(question=confirm_q).model_dump_json(),
+                        act_fn=_noop_confirm_act,
+                        expect=None,
+                        irreversible=False,
+                        gate_kind="G3",
+                        prior_completed=tuple(completed),
+                        is_gui_or_fs=True,
+                        gate_sensitive=False,
+                    )
+                    if confirm_outcome.status == "HALTED":
+                        return (
+                            "HALTED",
+                            confirm_outcome.error or "Kill switch triggered",
+                            None,
+                            None,
+                            None,
+                        )
+                    if confirm_outcome.status == "ABORTED":
+                        return (
+                            "ABORTED",
+                            confirm_outcome.error
+                            or f"Operator aborted {confirm_outcome.gate_id}",
+                            None,
+                            None,
+                            None,
+                        )
+                    if confirm_outcome.status != "VERIFIED":
+                        return (
+                            "FAILED",
+                            f"Step {confirm_si} (ask_user confirm) failed: "
+                            f"{confirm_outcome.error or 'verification failed'}",
+                            None,
+                            None,
+                            None,
+                        )
+                    completed.append(confirm_si)
+                    last_verified = confirm_si
+                    confirm_out = (
+                        confirm_outcome.result.output
+                        if (
+                            confirm_outcome.result is not None
+                            and isinstance(confirm_outcome.result.output, dict)
+                        )
+                        else {}
+                    )
+                    confirm_reply = str(confirm_out.get("answer", "")).strip()
+                    reply_low = confirm_reply.lower()
+                    if reply_low.startswith(ai_prefix_sp):
+                        pending_mode = "ai"
+                        ai_inst = confirm_reply[len(ai_prefix_sp) :].strip()
+                        continue
+                    if reply_low == _EDIT_DRAFT_CMD:
+                        pending_mode = "edit"
+                        continue
+                    if reply_low == _UNDO_DRAFT_CMD:
+                        pending_mode = "prev"
+                        continue
+                    if draft_text and reply_low in _ACCEPT_DRAFT_TOKENS:
+                        raw_answer = draft_text
+                    else:
+                        raw_answer = confirm_reply
+                    outputs[f"user_input_s{ask_step_idx}"] = raw_answer
+                    break
+
             if target_elem is None or target_adapter_n is None:
                 if is_sensitive:
                     return (
@@ -1508,136 +1954,10 @@ async def execute_live_dag(
                     )
                 return (None, None, ask_outcome.result, ask_action, raw_answer)
 
-            if (
-                not is_sensitive
-                and target_elem.role in ("input", "textarea")
-                and raw_answer.strip().lower().startswith("/ai ")
-            ):
-                ai_inst = raw_answer.strip()[4:].strip()
-                draft_text = ""
-                draft_err: str | None = None
-                if runtime.router is None:
-                    draft_err = "no ModelRouter configured"
-                else:
-                    ctx_text = (
-                        f"Original task:\n{task_text}\n\n"
-                        "Current page state (already filled values, secrets masked):\n"
-                        f"{cur_compact}"
-                    )
-                    sys_inst = (
-                        f"Draft ONLY the text to enter into field '{fill_desc}' following this "
-                        f"instruction: {ai_inst}. Return plain text only (no quotes, no "
-                        "markdown fences, no preamble). Use ONLY facts present in the context; "
-                        "do not invent credentials, degrees, employers, or contact details."
-                    )
-                    try:
-                        draft_text = (
-                            await llm_summarize(
-                                runtime.router,
-                                ctx_text,
-                                instruction=sys_inst,
-                                request_id=f"{run_id}-draft-s{ask_step_idx}",
-                                max_tokens=512,
-                            )
-                        ).strip()
-                    except (PoolError, ValueError, RuntimeError) as exc:
-                        draft_err = f"{type(exc).__name__}: {exc}"
-                    finally:
-                        _mirror_new_llm_calls(ask_step_idx)
-
-                confirm_si = next_step_idx
-                next_step_idx += 1
-                if loop.machine.state == "VERIFYING":
-                    loop.machine.transition("EXECUTING")
-                if draft_text:
-                    confirm_q = (
-                        f"Proposed AI draft for '{fill_desc}':\n\n{draft_text}\n\n"
-                        "Type 'use' to accept, 'x' to abort, or enter replacement text:"
-                    )
-                else:
-                    confirm_q = (
-                        f"AI draft unavailable ({draft_err or 'empty output'}). "
-                        f"Enter value manually for '{fill_desc}' (or 'x' to abort):"
-                    )
-
-                async def _noop_confirm_act(_act: Action | None) -> ResultEnvelope:
-                    raise RuntimeError(
-                        "ask_user confirm must be handled inside KernelLoop.execute_step()"
-                    )
-
-                confirm_outcome = await loop.execute_step(
-                    run_id=run_id,
-                    step_index=confirm_si,
-                    description=confirm_q,
-                    compact_state=cur_compact,
-                    action=AskUserAction(question=confirm_q),
-                    intended_action_json=AskUserAction(question=confirm_q).model_dump_json(),
-                    act_fn=_noop_confirm_act,
-                    expect=None,
-                    irreversible=False,
-                    gate_kind="G3",
-                    prior_completed=tuple(completed),
-                    is_gui_or_fs=True,
-                    gate_sensitive=False,
-                )
-                if confirm_outcome.status == "HALTED":
-                    return (
-                        "HALTED",
-                        confirm_outcome.error or "Kill switch triggered",
-                        None,
-                        None,
-                        None,
-                    )
-                if confirm_outcome.status == "ABORTED":
-                    return (
-                        "ABORTED",
-                        confirm_outcome.error or f"Operator aborted {confirm_outcome.gate_id}",
-                        None,
-                        None,
-                        None,
-                    )
-                if confirm_outcome.status != "VERIFIED":
-                    return (
-                        "FAILED",
-                        f"Step {confirm_si} (ask_user confirm) failed: "
-                        f"{confirm_outcome.error or 'verification failed'}",
-                        None,
-                        None,
-                        None,
-                    )
-                completed.append(confirm_si)
-                last_verified = confirm_si
-                confirm_out = (
-                    confirm_outcome.result.output
-                    if (
-                        confirm_outcome.result is not None
-                        and isinstance(confirm_outcome.result.output, dict)
-                    )
-                    else {}
-                )
-                confirm_reply = str(confirm_out.get("answer", "")).strip()
-                if draft_text and confirm_reply.lower() in ("use", "yes", "y", "ok", "accept"):
-                    raw_answer = draft_text
-                else:
-                    raw_answer = confirm_reply
-                outputs[f"user_input_s{ask_step_idx}"] = raw_answer
-
             if target_elem.role == "select":
                 fill_action: Action = SelectAction(n=target_adapter_n, option=raw_answer)
             elif target_elem.role in ("checkbox", "radio"):
-                if raw_answer.strip().lower() in (
-                    "no",
-                    "n",
-                    "false",
-                    "0",
-                    "skip",
-                    "uncheck",
-                    "unchecked",
-                    "off",
-                    "disable",
-                    "disabled",
-                    "decline",
-                ):
+                if raw_answer.strip().lower() in _DECLINE_TOGGLE_TOKENS:
                     return (None, None, ask_outcome.result, ask_action, None)
                 fill_action = ClickAction(n=target_adapter_n)
             else:
@@ -1715,6 +2035,9 @@ async def execute_live_dag(
                 )
             completed.append(fill_step_idx)
             last_verified = fill_step_idx
+            if not is_sensitive:
+                lbl_rec = target_elem.label.strip() if target_elem.label else fill_desc
+                draft_session.record_accepted(lbl_rec, raw_answer)
             return (None, None, fill_outcome.result, fill_outcome.action, None)
 
         if isinstance(action_obj, AskUserAction):
@@ -1724,7 +2047,6 @@ async def execute_live_dag(
             term_status, term_err, ask_res, _ask_act, open_ans = await _run_ask_and_act(
                 action_obj,
                 cur_node=node,
-                task_text=current_dag.task,
                 ask_step_idx=step_idx,
                 target_adapter_n=decided_target_adapter_n,
                 target_elem=decided_target_elem,
@@ -1751,7 +2073,20 @@ async def execute_live_dag(
             re_step = pstep.model_copy(
                 update={"description": f"{pstep.description} (operator answered: {open_ans})"}
             )
-            re_dec = await _decide_action_with_target(runtime, re_step, rendered, raw_url)
+            re_dec = await _decide_action_with_target(
+                runtime, re_step, rendered, raw_url, allow_done=can_skip_unmatched
+            )
+            if isinstance(re_dec.action, DoneAction):
+                _mirror_new_llm_calls(step_idx)
+                logger.info(
+                    "Skipping unmatched step %d (%s) after ask_user: %s",
+                    step_idx,
+                    node.tool,
+                    re_dec.action.summary,
+                )
+                completed_node_ids.add(node.id)
+                cursor += 1
+                continue
             if isinstance(re_dec.action, AskUserAction):
                 return _finish_report(
                     "FAILED",
@@ -1764,12 +2099,13 @@ async def execute_live_dag(
             if loop.machine.state == "VERIFYING":
                 loop.machine.transition("EXECUTING")
 
-        if (
+        is_submit_action = (
             is_gui_or_fs
             and node.tool != "fs.delete"
             and isinstance(action_obj, ClickAction)
             and _is_submit_click(rendered, action_obj)
-        ):
+        )
+        if is_submit_action and isinstance(action_obj, ClickAction):
             orig_submit_elem = _find_element_by_adapter_id(rendered, action_obj.n)
             missing = _find_missing_required_fields(rendered)
             if missing:
@@ -1790,6 +2126,110 @@ async def execute_live_dag(
                     c_n, a_n, elem = next_missing
                     asked_keys.add((elem.role, elem.label, elem.automation_id))
                     lbl = elem.label or f"{elem.role} [{c_n}]"
+                    if not guard_ran:
+                        cur_guard_si = step_idx
+                        guard_ran = True
+                    else:
+                        cur_guard_si = next_step_idx
+                        next_step_idx += 1
+
+                    auto_val: str | None = None
+                    if (
+                        runtime.router is not None
+                        and not elem.is_password
+                        and elem.role not in ("checkbox", "radio")
+                    ):
+                        auto_val = await _try_infer_required_field_from_task(
+                            runtime.router,
+                            task_text=current_dag.task,
+                            elem=elem,
+                            compact_state=compact_text,
+                            request_id=f"{run_id}-infer-s{cur_guard_si}",
+                            max_tokens=runtime.infer_max_tokens,
+                        )
+                        _mirror_new_llm_calls(cur_guard_si)
+
+                    if auto_val is not None:
+                        auto_action: Action = (
+                            SelectAction(n=a_n, option=auto_val)
+                            if elem.role == "select"
+                            else TypeAction(n=a_n, text=auto_val, clear=True)
+                        )
+                        if loop.machine.state == "VERIFYING":
+                            loop.machine.transition("EXECUTING")
+
+                        async def _auto_act_cb(
+                            act_obj: Action | None,
+                            _default: Action = auto_action,
+                            _si: int = cur_guard_si,
+                        ) -> ResultEnvelope:
+                            return await runtime.act(
+                                act_obj if act_obj is not None else _default, _si
+                            )
+
+                        def _auto_verify_cb(
+                            act: Action | None,
+                            res: ResultEnvelope,
+                            _n: DagNode = node,
+                        ) -> VerificationResult:
+                            return _verify_live_step(
+                                _n, act, res, require_postcondition=require_postcondition
+                            )
+
+                        def _auto_after_cb(
+                            _act: Action | None,
+                            _res: ResultEnvelope,
+                            _si: int = cur_guard_si,
+                        ) -> None:
+                            _mirror_new_llm_calls(_si)
+
+                        auto_outcome = await loop.execute_step(
+                            run_id=run_id,
+                            step_index=cur_guard_si,
+                            description=f"Auto-fill required field {lbl} from task context",
+                            compact_state=compact_text,
+                            action=auto_action,
+                            intended_action_json=auto_action.model_dump_json(),
+                            act_fn=_auto_act_cb,
+                            expect=None,
+                            irreversible=False,
+                            gate_kind=None,
+                            max_retries=max_retries,
+                            prior_completed=tuple(completed),
+                            verify_fallback=_auto_verify_cb,
+                            is_gui_or_fs=True,
+                            on_after_attempt=_auto_after_cb,
+                            is_sensitive_action=lambda _a: False,
+                        )
+                        if auto_outcome.status == "HALTED":
+                            return _finish_report(
+                                "HALTED", auto_outcome.error or "Kill switch triggered"
+                            )
+                        if auto_outcome.status == "ABORTED":
+                            return _finish_report(
+                                "ABORTED",
+                                auto_outcome.error
+                                or f"Operator aborted {auto_outcome.gate_id}",
+                            )
+                        if auto_outcome.status != "VERIFIED":
+                            return _finish_report(
+                                "FAILED",
+                                f"Step {cur_guard_si} (auto-fill {lbl}) failed: "
+                                f"{auto_outcome.error or 'verification failed'}",
+                            )
+                        completed.append(cur_guard_si)
+                        last_verified = cur_guard_si
+                        outputs[f"auto_filled_s{cur_guard_si}"] = auto_val
+                        draft_session.record_accepted(lbl, auto_val)
+                        raw_state = await runtime.perceive()
+                        rendered = render_compact_state(
+                            raw_state, max_tokens=runtime.decide_compact_tokens
+                        )
+                        compact_text = rendered.text
+                        raw_url = raw_state.url
+                        missing = _find_missing_required_fields(rendered)
+                        continue
+
                     if elem.role == "select":
                         q_text = f"Required selection '{lbl}' is empty. Choose an option:"
                         q_opts = elem.options
@@ -1799,17 +2239,10 @@ async def execute_live_dag(
                     else:
                         q_text = f"Required field '{lbl}' is empty. Provide a value:"
                         q_opts = ()
-                    if not guard_ran:
-                        ask_si = step_idx
-                        guard_ran = True
-                    else:
-                        ask_si = next_step_idx
-                        next_step_idx += 1
                     term_status, term_err, _fill_res, fill_act, _open = await _run_ask_and_act(
                         AskUserAction(question=q_text, options=q_opts),
                         cur_node=node,
-                        task_text=current_dag.task,
-                        ask_step_idx=ask_si,
+                        ask_step_idx=cur_guard_si,
                         target_adapter_n=a_n,
                         target_elem=elem,
                         cur_compact=compact_text,
@@ -1850,10 +2283,20 @@ async def execute_live_dag(
                         )
                     action_obj = re_submit.action
                 intended_json = action_obj.model_dump_json()
+                is_submit_action = is_submit_action or (
+                    isinstance(action_obj, ClickAction)
+                    and _is_submit_click(rendered, action_obj)
+                )
                 step_idx = next_step_idx
                 next_step_idx += 1
                 if loop.machine.state == "VERIFYING":
                     loop.machine.transition("EXECUTING")
+
+        # INV-1 defense-in-depth: force G1 even when planner chose browser.click for submit.
+        step_irreversible = spec.irreversible or is_submit_action
+        step_gate_kind: GateKind | None = (
+            spec.default_gate or ("G1" if is_submit_action else None)
+        )
 
         replanned_dag: DagPlan | None = None
 
@@ -1936,11 +2379,11 @@ async def execute_live_dag(
             intended_action_json=intended_json,
             act_fn=_act_cb,
             expect=expect,
-            irreversible=spec.irreversible,
-            gate_kind=spec.default_gate,
+            irreversible=step_irreversible,
+            gate_kind=step_gate_kind,
             gate_reason_override=(
                 f"Required gate before {node.tool}"
-                if (spec.irreversible or spec.default_gate is not None)
+                if (step_irreversible or step_gate_kind is not None)
                 else None
             ),
             max_retries=max_retries,
@@ -2124,6 +2567,24 @@ async def execute_live_dag(
             continue
 
         completed_node_ids.add(node.id)
+        if (
+            is_gui_or_fs
+            and last_action is not None
+            and isinstance(last_action, (TypeAction, SelectAction))
+            and not _targets_password_element(last_rendered, last_action)
+        ):
+            matched_el = _find_element_by_adapter_id(last_rendered, last_action.n)
+            rec_lbl = (
+                matched_el.label.strip()
+                if matched_el is not None and matched_el.label.strip()
+                else (node.description or node.tool)
+            )
+            rec_val = (
+                last_action.text
+                if isinstance(last_action, TypeAction)
+                else last_action.option
+            )
+            draft_session.record_accepted(rec_lbl, rec_val)
         if last_result is not None:
             final_output = last_result.output
             if node.output is not None:
