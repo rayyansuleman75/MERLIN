@@ -40,6 +40,7 @@ from merlin.core.dsl import (
 logger = logging.getLogger(__name__)
 
 DEFAULT_DOWNLOADS_DIR = Path("artifacts") / "downloads"
+DEFAULT_CLICK_SETTLE_S = 0.08
 DEFAULT_ENTER_SETTLE_S = 0.2
 DEFAULT_ENTER_NAV_TIMEOUT_MS = 5000.0
 _LOAD_STATES: frozenset[str] = frozenset({"domcontentloaded", "load", "networkidle"})
@@ -214,6 +215,7 @@ class WebActuator:
         default_scroll_px: int = 500,
         default_extract_chars: int = 12000,
         max_allowed_extract_chars: int = 20000,
+        click_settle_s: float = DEFAULT_CLICK_SETTLE_S,
         ajax_settle_timeout_s: float = 2.5,
         select_debounce_s: float = 0.75,
         min_hydrated_chars: int = 80,
@@ -225,6 +227,8 @@ class WebActuator:
             raise ValueError("default_extract_chars must be >= 1")
         if max_allowed_extract_chars < default_extract_chars:
             raise ValueError("max_allowed_extract_chars must be >= default_extract_chars")
+        if click_settle_s < 0.0:
+            raise ValueError("click_settle_s must be >= 0")
         if ajax_settle_timeout_s < 0.0:
             raise ValueError("ajax_settle_timeout_s must be >= 0")
         if select_debounce_s < 0.0:
@@ -244,6 +248,7 @@ class WebActuator:
         self._default_scroll_px = default_scroll_px
         self._default_extract_chars = default_extract_chars
         self._max_allowed_extract_chars = max_allowed_extract_chars
+        self._click_settle_s = click_settle_s
         self._ajax_settle_timeout_s = ajax_settle_timeout_s
         self._select_debounce_s = select_debounce_s
         self._min_hydrated_chars = min_hydrated_chars
@@ -362,54 +367,162 @@ class WebActuator:
             with contextlib.suppress(PlaywrightError, PlaywrightTimeoutError):
                 await locator.locator("xpath=..").hover(timeout=2000.0)
         before_url = page.url
-        is_toggle = bool(
-            await locator.evaluate(
-                "el => el.tagName === 'INPUT' && "
-                "['checkbox', 'radio'].includes((el.getAttribute('type') || '').toLowerCase())"
-            )
+        ctrl_meta: dict[str, Any] = await locator.evaluate(
+            """el => {
+                const tag = (el.tagName || '').toUpperCase();
+                const type = (el.getAttribute('type') || '').toLowerCase();
+                const role = (el.getAttribute('role') || '').toLowerCase();
+                const isToggle =
+                  (tag === 'INPUT' && ['checkbox', 'radio'].includes(type))
+                  || ['checkbox', 'radio', 'switch'].includes(role);
+                const isCombo =
+                  tag === 'INPUT' && Boolean(el.readOnly)
+                  && (role === 'combobox' || el.getAttribute('aria-haspopup') === 'listbox');
+                return {
+                  isToggle,
+                  isCombo,
+                  checked: ('checked' in el)
+                    ? Boolean(el.checked) : el.getAttribute('aria-checked'),
+                  expanded: el.getAttribute('aria-expanded'),
+                  selected: el.getAttribute('aria-selected'),
+                  pressed: el.getAttribute('aria-pressed'),
+                  disabled: Boolean(el.disabled) || el.getAttribute('aria-disabled') === 'true',
+                };
+            }"""
         )
+        is_toggle = bool(ctrl_meta.get("isToggle"))
+        is_combo = bool(ctrl_meta.get("isCombo"))
+        before_page: dict[str, Any] = {"dialogs": 0, "alerts": []}
+        with contextlib.suppress(PlaywrightError):
+            before_page = await page.evaluate(
+                """() => ({
+                    dialogs: document.querySelectorAll(
+                      'dialog[open], [role="dialog"], [aria-modal="true"]'
+                    ).length,
+                    alerts: Array.from(
+                      document.querySelectorAll('[role="alert"], [aria-live="assertive"]')
+                    )
+                      .map(a => (a.textContent || '').replace(/\\s+/g, ' ').trim())
+                      .filter(Boolean)
+                      .slice(0, 3),
+                })"""
+            )
         pending, saw_request, stop_track = self._track_action_requests(page)
         try:
+            click_timeout = 1500.0 if (is_toggle or is_combo) else 30000.0
             try:
-                await locator.click(timeout=1500.0 if is_toggle else 30000.0)
+                await locator.click(timeout=click_timeout)
             except PlaywrightTimeoutError as exc:
-                if not is_toggle or "intercepts pointer events" not in str(exc):
+                if not (is_toggle or is_combo) or "intercepts pointer events" not in str(exc):
                     raise
-                wrap_lbl = locator.locator("xpath=ancestor::label[1]")
-                if await wrap_lbl.count() > 0:
-                    await wrap_lbl.first.click()
-                else:
-                    clicked_for = bool(
+                if is_combo:
+                    # Target-blind fallback for opacity:0 comboboxes under visible label wrappers.
+                    clicked_wrap = bool(
                         await locator.evaluate(
                             """el => {
-                                const root = (typeof el.getRootNode === 'function')
-                                  ? el.getRootNode() : document;
-                                if (!el.id || !root || typeof root.querySelector !== 'function') {
-                                  return false;
+                                let cur = el.parentElement;
+                                for (let d = 0; d < 4 && cur; d++, cur = cur.parentElement) {
+                                  const ctrls = cur.querySelectorAll(
+                                    'input, select, textarea, button, a[href], [role="combobox"]'
+                                  ).length;
+                                  if (ctrls > 1) break;
+                                  const r = cur.getBoundingClientRect();
+                                  if (r.width > 0 && r.height > 0) {
+                                    cur.click();
+                                    return true;
+                                  }
                                 }
-                                const esc = (typeof CSS !== 'undefined' && CSS.escape)
-                                  ? CSS.escape(el.id) : el.id;
-                                const lbl = root.querySelector(`label[for="${esc}"]`);
-                                if (!lbl) return false;
-                                lbl.click();
-                                return true;
+                                return false;
                             }"""
                         )
                     )
-                    if not clicked_for:
+                    if not clicked_wrap:
                         raise
+                else:
+                    wrap_lbl = locator.locator("xpath=ancestor::label[1]")
+                    if await wrap_lbl.count() > 0:
+                        await wrap_lbl.first.click()
+                    else:
+                        clicked_for = bool(
+                            await locator.evaluate(
+                                """el => {
+                                    const root = (typeof el.getRootNode === 'function')
+                                      ? el.getRootNode() : document;
+                                    if (
+                                      !el.id || !root || typeof root.querySelector !== 'function'
+                                    ) {
+                                      return false;
+                                    }
+                                    const esc = (typeof CSS !== 'undefined' && CSS.escape)
+                                      ? CSS.escape(el.id) : el.id;
+                                    const lbl = root.querySelector(`label[for="${esc}"]`);
+                                    if (!lbl) return false;
+                                    lbl.click();
+                                    return true;
+                                }"""
+                            )
+                        )
+                        if not clicked_for:
+                            raise
             await self._settle_after_enter(
                 page,
                 pending_requests=pending,
                 saw_request=saw_request,
-                idle_grace_s=self._select_debounce_s if is_toggle else DEFAULT_ENTER_SETTLE_S,
+                idle_grace_s=self._select_debounce_s if is_toggle else self._click_settle_s,
             )
         finally:
             stop_track()
+
+        navigated = page.url != before_url
+        after_el: dict[str, Any] | None = None
+        if not navigated:
+            with contextlib.suppress(PlaywrightError):
+                after_el = await locator.evaluate(
+                    """el => ({
+                        checked: ('checked' in el)
+                          ? Boolean(el.checked) : el.getAttribute('aria-checked'),
+                        expanded: el.getAttribute('aria-expanded'),
+                        selected: el.getAttribute('aria-selected'),
+                        pressed: el.getAttribute('aria-pressed'),
+                        disabled: (
+                          Boolean(el.disabled) || el.getAttribute('aria-disabled') === 'true'
+                        ),
+                    })"""
+                )
+        after_page: dict[str, Any] = before_page
+        with contextlib.suppress(PlaywrightError):
+            after_page = await page.evaluate(
+                """() => ({
+                    dialogs: document.querySelectorAll(
+                      'dialog[open], [role="dialog"], [aria-modal="true"]'
+                    ).length,
+                    alerts: Array.from(
+                      document.querySelectorAll('[role="alert"], [aria-live="assertive"]')
+                    )
+                      .map(a => (a.textContent || '').replace(/\\s+/g, ' ').trim())
+                      .filter(Boolean)
+                      .slice(0, 3),
+                })"""
+            )
+        el_changed = bool(
+            after_el is not None
+            and any(
+                after_el.get(k) != ctrl_meta.get(k)
+                for k in ("checked", "expanded", "selected", "pressed", "disabled")
+            )
+        )
+        dialog_changed = int(after_page.get("dialogs", 0)) != int(before_page.get("dialogs", 0))
+        prev_alerts = set(before_page.get("alerts") or ())
+        new_alerts = [a for a in (after_page.get("alerts") or ()) if a not in prev_alerts]
         return {
             "clicked_n": action.n,
             "url": page.url,
-            "navigated": page.url != before_url,
+            "navigated": navigated,
+            "state_changed": el_changed or dialog_changed,
+            "dialog_changed": dialog_changed,
+            "new_alerts": new_alerts,
+            "checked": after_el.get("checked") if after_el is not None else None,
+            "expanded": after_el.get("expanded") if after_el is not None else None,
         }
 
     def _track_action_requests(
@@ -423,16 +536,19 @@ class WebActuator:
             page_url.split("/", 3)[:3] if page_url.startswith(("http://", "https://")) else None
         )
         pending: set[Any] = set()
-        saw_nav: list[bool] = [False]
+        # [0]=document navigation observed; [1]=any doc or same-origin fetch/xhr observed.
+        saw_nav: list[bool] = [False, False]
 
         def _on_req(req: Any) -> None:
             rtype = getattr(req, "resource_type", None)
             if rtype == "document":
                 saw_nav[0] = True
+                saw_nav[1] = True
                 pending.add(req)
             elif rtype in ("fetch", "xhr"):
                 req_url = str(getattr(req, "url", ""))
                 if page_origin is None or req_url.split("/", 3)[:3] == page_origin:
+                    saw_nav[1] = True
                     pending.add(req)
 
         def _on_done(req: Any) -> None:
@@ -461,8 +577,12 @@ class WebActuator:
             await asyncio.sleep(idle_grace_s)
         else:
             grace_deadline = time.monotonic() + idle_grace_s
-            while not saw_request[0] and time.monotonic() < grace_deadline:
-                await asyncio.sleep(min(0.05, self._poll_interval_s))
+            while time.monotonic() < grace_deadline:
+                if saw_request[0]:
+                    break
+                if len(saw_request) > 1 and saw_request[1] and not pending_requests:
+                    break
+                await asyncio.sleep(min(0.02, self._poll_interval_s))
         if pending_requests is None:
             with contextlib.suppress(PlaywrightTimeoutError):
                 await page.wait_for_load_state(
@@ -531,11 +651,20 @@ class WebActuator:
     async def select(self, action: SelectAction) -> dict[str, Any]:
         page = await self._get_page()
         locator = await self._locate_element(page, action.n)
-        match_by: str | None = await locator.evaluate(
+        match_info: dict[str, str] | None = await locator.evaluate(
             """(el, opt) => {
                 const opts = Array.from(el.options || []);
-                if (opts.some(o => (o.label || o.text || '').trim() === opt)) return 'label';
-                if (opts.some(o => o.value === opt)) return 'value';
+                const exactLbl = opts.find(o => (o.label || o.text || '').trim() === opt);
+                if (exactLbl) {
+                  return { mode: 'label', val: (exactLbl.label || exactLbl.text).trim() };
+                }
+                const exactVal = opts.find(o => o.value === opt);
+                if (exactVal) return { mode: 'value', val: exactVal.value };
+                const low = opt.trim().toLowerCase();
+                const ciLbl = opts.find(
+                  o => (o.label || o.text || '').trim().toLowerCase() === low
+                );
+                if (ciLbl) return { mode: 'label', val: (ciLbl.label || ciLbl.text).trim() };
                 return null;
             }""",
             action.option,
@@ -543,10 +672,10 @@ class WebActuator:
         before_url = page.url
         pending, saw_request, stop_track = self._track_action_requests(page)
         try:
-            if match_by == "label":
-                selected = await locator.select_option(label=action.option)
-            elif match_by == "value":
-                selected = await locator.select_option(value=action.option)
+            if match_info is not None and match_info["mode"] == "label":
+                selected = await locator.select_option(label=match_info["val"])
+            elif match_info is not None and match_info["mode"] == "value":
+                selected = await locator.select_option(value=match_info["val"])
             else:
                 raise ValueError(
                     f"Option {action.option!r} not found in <select> element {action.n}"

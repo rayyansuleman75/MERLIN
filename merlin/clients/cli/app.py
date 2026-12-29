@@ -33,6 +33,18 @@ from merlin.core.audit import AuditStore
 from merlin.core.dsl import TypeAction, parse_action
 from merlin.core.dsl.interpolate import InterpolationError
 from merlin.core.gates import GateQueue
+
+GATE_SHUTDOWN_TIMEOUT_S = 0.5
+
+
+async def _stop_gate_loop(
+    stop_gate: asyncio.Event,
+    gate_task: asyncio.Task[None],
+) -> None:
+    stop_gate.set()
+    done, _pending = await asyncio.wait({gate_task}, timeout=GATE_SHUTDOWN_TIMEOUT_S)
+    if not done:
+        gate_task.cancel()
 from merlin.core.kill_switch import KillSwitch
 from merlin.core.loop import CheckpointStore, KernelLoop, RunPlan, RunReport
 from merlin.core.planning import (
@@ -245,8 +257,7 @@ async def run_live_task(
         try:
             kernel_report = await loop.execute_plan(run_id=run_id, plan=run_plan)
         finally:
-            stop_gate.set()
-            await gate_task
+            await _stop_gate_loop(stop_gate, gate_task)
         renderer.render_report(kernel_report)
         if kernel_report.status == "COMPLETED":
             entries = traj_store.load_run(run_id)
@@ -279,22 +290,83 @@ async def run_live_task(
     )
     runtime: MultiBodyRuntime | None = None
     try:
-        ok, clarified = await clarify_if_ambiguous(task_text, gate_queue=gates, run_id=run_id)
-        if not ok:
-            audit.finish_run(
-                run_id=run_id,
-                status="ABORTED",
-                report_json=json.dumps({"reason": "aborted_at_clarification"}),
-            )
-            renderer._write("ABORTED during pre-execution clarification.")
-            return 1
-        effective_task = f"{task_text} (Clarification: {clarified})" if clarified else task_text
+        from merlin.core.gates import build_g3_request
+        from merlin.core.planning.validator import ClarifyPlan
 
-        renderer.render_task_header(effective_task)
+        renderer.render_task_header(task_text)
         try:
-            planned = await plan_task(
-                active_router, active_registry, effective_task, request_id=req_id
+            first_plan = await plan_task(
+                active_router,
+                active_registry,
+                task_text,
+                request_id=req_id,
+                allow_clarify=True,
             )
+            if isinstance(first_plan, ClarifyPlan):
+                clarify_gid = f"{run_id}-clarify"
+                cands = [
+                    {"label": f"Q{i + 1}", "question": q}
+                    for i, q in enumerate(first_plan.questions)
+                ]
+                summary = (
+                    first_plan.questions[0]
+                    if len(first_plan.questions) == 1
+                    else "\n".join(
+                        f"{i + 1}. {q}" for i, q in enumerate(first_plan.questions)
+                    )
+                )
+                gates.open_gate(
+                    build_g3_request(
+                        gate_id=clarify_gid,
+                        run_id=run_id,
+                        step_index=0,
+                        intended_action=f"ask_user({first_plan.questions[0]!r})",
+                        candidates=cands,
+                        question=summary,
+                        prompt_purpose="clarify",
+                        reason="Clarify goal before execution (FR-INT-05)",
+                    )
+                )
+                c_dec = await gates.wait_for_decision(clarify_gid)
+                if c_dec.outcome == "abort":
+                    for entry in active_router.ledger.list_entries():
+                        if entry.request_id.startswith(req_id):
+                            audit.record_llm_call(
+                                run_id=run_id,
+                                step_index=0,
+                                request_id=entry.request_id,
+                                provider=entry.provider,
+                                model=entry.model,
+                                role=entry.role,
+                                total_tokens=entry.total_tokens,
+                                latency_ms=entry.latency_ms,
+                            )
+                    audit.finish_run(
+                        run_id=run_id,
+                        status="ABORTED",
+                        report_json=json.dumps({"reason": "aborted_at_clarification"}),
+                    )
+                    renderer._write("ABORTED during pre-execution clarification.")
+                    return 1
+                clarified = c_dec.note.strip()
+                if c_dec.edited_action is not None:
+                    raw_ans = c_dec.edited_action.get("answer")
+                    if isinstance(raw_ans, str) and raw_ans.strip():
+                        clarified = raw_ans.strip()
+                effective_task = (
+                    f"{task_text} (Clarification: {clarified})" if clarified else task_text
+                )
+                if clarified:
+                    renderer.render_task_header(effective_task)
+                planned = await plan_task(
+                    active_router,
+                    active_registry,
+                    effective_task,
+                    request_id=f"{req_id}:clarify-plan",
+                    allow_clarify=False,
+                )
+            else:
+                planned = first_plan
         except PlanValidationError as exc:
             audit.finish_run(
                 run_id=run_id,
@@ -378,8 +450,7 @@ async def run_live_task(
             )
         raise
     finally:
-        stop_gate.set()
-        await gate_task
+        await _stop_gate_loop(stop_gate, gate_task)
         if runtime is not None:
             await runtime.close()
 
@@ -602,8 +673,7 @@ async def submit_replay(
     try:
         report = await executor.replay(run_id=active_run_id, playbook=playbook, params=params)
     finally:
-        stop_gate.set()
-        await gate_task
+        await _stop_gate_loop(stop_gate, gate_task)
         if runtime is not None:
             await runtime.close()
 
@@ -791,8 +861,7 @@ def main(
             try:
                 report = await loop.resume_plan(run_id=args.run_id, plan=plan)
             finally:
-                stop_gate.set()
-                await gate_task
+                await _stop_gate_loop(stop_gate, gate_task)
                 await runtime.close()
             renderer.render_report(report)
             return report

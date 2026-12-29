@@ -117,3 +117,63 @@ def test_topological_order_and_known_row_param_and_type_checks() -> None:
 
     with pytest.raises(PlanValidationError):
         topological_order(extra_arg, reg)
+
+
+async def test_planner_clarify_plan_and_allow_clarify_repair(tmp_path: Path) -> None:
+    """ClarifyPlan caps at MAX_CLARIFY_QUESTIONS and is rejected when allow_clarify=False."""
+    import json
+
+    from merlin.core.planning.planner import plan_task
+    from merlin.core.planning.validator import ClarifyPlan
+    from merlin.pool import (
+        CallLedger,
+        DeterministicMockProvider,
+        MockStep,
+        ModelRouter,
+        PoolConfig,
+        ProviderConfig,
+    )
+
+    cfg = PoolConfig(
+        role_to_tier={
+            "decide": "small",
+            "extract": "small",
+            "compact": "small",
+            "plan": "large",
+            "replan": "large",
+            "vision": "vision",
+        },
+        providers=(
+            ProviderConfig(
+                id="mock-large",
+                adapter="mock",
+                api_key_env="MOCK_KEY",
+                model="mock-l",
+                tier="large",
+                roles=("plan", "replan"),
+                priority=1,
+            ),
+        ),
+    )
+    clarify_json = json.dumps(
+        {"status": "CLARIFY", "questions": ["Size?", "Color?", "Budget?", "Ignored 4th?"]}
+    )
+    ok_dag = json.dumps(
+        {"status": "OK", "task": "t", "nodes": [{"id": "s1", "tool": "browser.back", "args": {}}]}
+    )
+    mock = DeterministicMockProvider(
+        [MockStep(content=clarify_json), MockStep(content=clarify_json), MockStep(content=ok_dag)],
+        provider_id="mock-large",
+        model="mock-l",
+    )
+    router = ModelRouter(cfg, CallLedger(tmp_path / "clar.db"), adapters={"mock-large": mock})
+    reg = load_tool_registry()
+
+    first = await plan_task(router, reg, "Buy a shirt", allow_clarify=True)
+    assert isinstance(first, ClarifyPlan)
+    assert first.questions == ("Size?", "Color?", "Budget?")
+
+    # allow_clarify=False rejects CLARIFY and auto-repairs to OK DAG.
+    second = await plan_task(router, reg, "Buy a shirt (Size M, Black)", allow_clarify=False)
+    assert isinstance(second, DagPlan)
+    assert second.nodes[0].tool == "browser.back"

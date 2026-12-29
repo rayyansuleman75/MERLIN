@@ -16,6 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from merlin.core.dsl.models import GateKind
 
 GateOutcome = Literal["approve", "edit", "abort"]
+PromptPurpose = Literal["disambiguate", "clarify", "input", "draft_confirm"]
 
 _GATE_SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS gate_queue (
@@ -62,6 +63,7 @@ class EvidencePack(BaseModel):
     manifest: dict[str, Any] | None = None
     reason: str = ""
     sensitive: bool = False
+    prompt_purpose: PromptPurpose | None = None
 
 
 class GateRequest(BaseModel):
@@ -443,6 +445,7 @@ def build_g3_request(
     compact_state: str = "",
     screenshot_path: str | None = None,
     sensitive: bool = False,
+    prompt_purpose: PromptPurpose | None = None,
     reason: str = "Multiple candidate targets require disambiguation (G3)",
 ) -> GateRequest:
     """Build a G3 ambiguity-disambiguation or ask_user inquiry gate request (FR-GATE-03)."""
@@ -454,6 +457,16 @@ def build_g3_request(
         if candidates
         else tuple({"label": opt} for opt in options)
     )
+    if prompt_purpose is not None:
+        eff_purpose: PromptPurpose = prompt_purpose
+    elif any("path" in c for c in resolved_candidates):
+        eff_purpose = "disambiguate"
+    elif any("question" in c for c in resolved_candidates):
+        eff_purpose = "clarify"
+    elif clean_question:
+        eff_purpose = "input"
+    else:
+        eff_purpose = "disambiguate"
     return GateRequest(
         gate_id=gate_id,
         run_id=run_id,
@@ -467,6 +480,7 @@ def build_g3_request(
             candidates=resolved_candidates,
             reason=reason,
             sensitive=sensitive,
+            prompt_purpose=eff_purpose,
         ),
     )
 

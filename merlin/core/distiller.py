@@ -46,6 +46,7 @@ CREATE TABLE IF NOT EXISTS run_trajectories (
     verify_passed INTEGER NOT NULL CHECK (verify_passed IN (0, 1)),
     verify_reason TEXT NOT NULL,
     gate_id TEXT,
+    result_json TEXT,
     recorded_ts_utc TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_traj_run ON run_trajectories (run_id, step_index, id);
@@ -65,6 +66,12 @@ class TrajectoryStore:
         with self._session() as conn:
             conn.execute("PRAGMA journal_mode=WAL;")
             conn.executescript(_TRAJECTORY_SCHEMA_SQL)
+            cols = {
+                str(row[1])
+                for row in conn.execute("PRAGMA table_info(run_trajectories)").fetchall()
+            }
+            if "result_json" not in cols:
+                conn.execute("ALTER TABLE run_trajectories ADD COLUMN result_json TEXT")
 
     @contextmanager
     def _session(self) -> Iterator[sqlite3.Connection]:
@@ -82,8 +89,8 @@ class TrajectoryStore:
                 """
                 INSERT INTO run_trajectories (
                     run_id, step_index, compact_state, action_json,
-                    verify_passed, verify_reason, gate_id, recorded_ts_utc
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    verify_passed, verify_reason, gate_id, result_json, recorded_ts_utc
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     entry.run_id,
@@ -93,6 +100,7 @@ class TrajectoryStore:
                     1 if entry.verify_passed else 0,
                     entry.verify_reason,
                     entry.gate_id,
+                    entry.result_json,
                     ts_utc,
                 ),
             )
@@ -103,7 +111,7 @@ class TrajectoryStore:
             rows = conn.execute(
                 """
                 SELECT run_id, step_index, compact_state, action_json,
-                       verify_passed, verify_reason, gate_id
+                       verify_passed, verify_reason, gate_id, result_json
                 FROM run_trajectories
                 WHERE run_id = ?
                 ORDER BY step_index ASC, id ASC
@@ -119,6 +127,7 @@ class TrajectoryStore:
                 verify_passed=bool(r[4]),
                 verify_reason=str(r[5]),
                 gate_id=str(r[6]) if r[6] is not None else None,
+                result_json=str(r[7]) if r[7] is not None else None,
             )
             for r in rows
         )
@@ -140,6 +149,43 @@ def _parameterize_value(value: Any, bindings: dict[str, str]) -> Any:
     if isinstance(value, dict):
         return {k: _parameterize_value(v, bindings) for k, v in value.items()}
     return value
+
+
+def _extract_ask_user_answer(entry: TrajectoryEntry) -> str | None:
+    """Return non-sensitive AskUserAction answer from entry.result_json, else None."""
+    if not entry.result_json:
+        return None
+    try:
+        payload = json.loads(entry.result_json)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(payload, dict) or payload.get("verb") != "ask_user":
+        return None
+    if payload.get("success") is not True:
+        return None
+    output = payload.get("output")
+    if not isinstance(output, dict):
+        return None
+    if output.get("sensitive") is True or output.get("is_password") is True:
+        return None
+    answer = output.get("answer")
+    if not isinstance(answer, str) or not answer.strip() or answer == "***":
+        return None
+    return answer
+
+
+def _bind_exact_user_input(
+    value: str,
+    ask_bindings: dict[str, str],
+    used_params: list[str],
+) -> str:
+    """Replace exact match of a prior non-sensitive ask_user answer with $param."""
+    param_name = ask_bindings.get(value)
+    if param_name is None:
+        return value
+    if param_name not in used_params:
+        used_params.append(param_name)
+    return f"${param_name}"
 
 
 def _extract_fingerprint(
@@ -289,6 +335,8 @@ def distill_trajectory(
 
     steps: list[PlaybookStep] = []
     gates: list[PlaybookGate] = []
+    ask_bindings: dict[str, str] = {}
+    used_ask_params: list[str] = []
 
     for idx, entry in enumerate(entries):
         if not entry.verify_passed:
@@ -308,6 +356,23 @@ def distill_trajectory(
             if secret_param not in param_names:
                 param_names.append(secret_param)
             bound_action = bound_action.model_copy(update={"text": f"${secret_param}"})
+        elif ask_bindings:
+            if isinstance(bound_action, TypeAction) and bound_action.text:
+                new_text = _bind_exact_user_input(
+                    bound_action.text, ask_bindings, used_ask_params
+                )
+                if new_text != bound_action.text:
+                    bound_action = bound_action.model_copy(update={"text": new_text})
+            elif isinstance(bound_action, FsAction):
+                fs_updates: dict[str, str] = {}
+                for field_name in ("src", "dst", "path"):
+                    val = getattr(bound_action, field_name)
+                    if isinstance(val, str) and val:
+                        new_val = _bind_exact_user_input(val, ask_bindings, used_ask_params)
+                        if new_val != val:
+                            fs_updates[field_name] = new_val
+                if fs_updates:
+                    bound_action = bound_action.model_copy(update=fs_updates)
 
         compact_page = compact_pages[idx] if idx < len(compact_pages) else None
         fingerprint = _extract_fingerprint(bound_action, compact_page)
@@ -318,6 +383,26 @@ def distill_trajectory(
         if verify_spec is not None and bindings:
             raw_verify = _parameterize_value(verify_spec.model_dump(), bindings)
             verify_spec = type(verify_spec).model_validate(raw_verify)
+        if verify_spec is not None and ask_bindings:
+            if isinstance(verify_spec, ValueMatchesSpec) and verify_spec.expected:
+                new_exp = _bind_exact_user_input(
+                    verify_spec.expected, ask_bindings, used_ask_params
+                )
+                if new_exp != verify_spec.expected:
+                    verify_spec = verify_spec.model_copy(update={"expected": new_exp})
+            elif (
+                isinstance(verify_spec, FileExistsSpec | FileHashSpec)
+                and verify_spec.path
+            ):
+                new_path = _bind_exact_user_input(
+                    verify_spec.path, ask_bindings, used_ask_params
+                )
+                if new_path != verify_spec.path:
+                    verify_spec = verify_spec.model_copy(update={"path": new_path})
+
+        ask_answer = _extract_ask_user_answer(entry)
+        if ask_answer is not None:
+            ask_bindings.setdefault(ask_answer, f"user_input_s{entry.step_index}")
 
         gate_kind = _infer_gate_kind(entry.gate_id)
         is_gated = gate_kind is not None
@@ -345,6 +430,10 @@ def distill_trajectory(
                 gate_kind=gate_kind,
             )
         )
+
+    for p in used_ask_params:
+        if p not in param_names:
+            param_names.append(p)
 
     playbook = PlaybookV1(
         name=name,

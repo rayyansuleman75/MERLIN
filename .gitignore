@@ -28,6 +28,10 @@ node_modules/
 dist/
 build/
 
+# Local archives (do not commit — SEC-1 / INV-2)
+*.zip
+*.rar
+
 # OS / Editor
 Thumbs.db
 .DS_Store

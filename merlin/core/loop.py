@@ -23,7 +23,13 @@ from merlin.core.dsl import (
     TypeAction,
     parse_action,
 )
-from merlin.core.gates import EvidencePack, GateQueue, GateRequest, build_g3_request
+from merlin.core.gates import (
+    EvidencePack,
+    GateQueue,
+    GateRequest,
+    PromptPurpose,
+    build_g3_request,
+)
 from merlin.core.kill_switch import KillSwitch
 from merlin.core.verify import (
     DEFAULT_POLL_INTERVAL_S,
@@ -153,6 +159,7 @@ class TrajectoryEntry(BaseModel):
     verify_passed: bool
     verify_reason: str
     gate_id: str | None = None
+    result_json: str | None = None
 
 
 class RunReport(BaseModel):
@@ -644,6 +651,7 @@ class KernelLoop:
         on_after_attempt: Callable[[Action | None, ResultEnvelope], None] | None = None,
         is_sensitive_action: StepSensitiveFn | None = None,
         gate_sensitive: bool = False,
+        gate_prompt_purpose: PromptPurpose | None = None,
     ) -> StepOutcome:
         """Execute one step via the canonical gate -> VER-03 ladder -> audit/traj/ckpt path."""
         if self._kill.is_triggered():
@@ -676,6 +684,7 @@ class KernelLoop:
                     compact_state=compact_state,
                     screenshot_path=shot_path,
                     sensitive=is_sensitive,
+                    prompt_purpose=gate_prompt_purpose,
                     reason=eff_reason,
                 )
             )
@@ -748,6 +757,7 @@ class KernelLoop:
                         verify_passed=True,
                         verify_reason=ask_verify.reason,
                         gate_id=gate_id,
+                        result_json=ask_result.model_dump_json(),
                     )
                 )
             self._checkpoints.save(

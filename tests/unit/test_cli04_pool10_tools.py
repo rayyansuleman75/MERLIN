@@ -261,6 +261,24 @@ async def test_tools_executors_and_parallel_scheduler_integration(tmp_path: Path
     hits = await web_search("merlin", limit=3, search_fn=_fake_search)
     assert len(hits) == 1
 
+    async def _fake_rank_search(_q: str, _limit: int) -> list[dict[str, str]]:
+        return [
+            {"title": "Primary", "url": "https://primary.test/a", "snippet": "1"},
+            {"title": "Spam News", "url": "https://bestnews.test/page/2/", "snippet": "2"},
+            {"title": "Docs Sub", "url": "https://docs.target.org/guide", "snippet": "3"},
+        ]
+
+    # Generic words must not override relevance ranking; page>=2 is still demoted.
+    generic_hits = await web_search("best news", limit=3, search_fn=_fake_rank_search)
+    assert [h["url"] for h in generic_hits] == [
+        "https://primary.test/a",
+        "https://docs.target.org/guide",
+        "https://bestnews.test/page/2/",
+    ]
+    # Explicit dotted domain in query promotes exact host or subdomain match.
+    host_hits = await web_search("target.org guide", limit=3, search_fn=_fake_rank_search)
+    assert host_hits[0]["url"] == "https://docs.target.org/guide"
+
     router = _mock_router(tmp_path / "sum.db", "Short summary.")
     summary = await llm_summarize(router, "Long input text")
     assert summary == "Short summary."

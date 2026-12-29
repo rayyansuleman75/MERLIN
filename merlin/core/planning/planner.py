@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from collections import deque
+from typing import Literal, overload
 
 from pydantic import BaseModel, ConfigDict
 
@@ -11,6 +12,7 @@ from merlin.core.gates import GateQueue, build_g3_request
 from merlin.core.planning.registry import ToolRegistry
 from merlin.core.planning.validator import (
     BlockedPlan,
+    ClarifyPlan,
     DagPlan,
     PlannerEnvelope,
     PlanValidationError,
@@ -28,9 +30,12 @@ Rules:
    `BLOCKED` merely because no single specialized tool covers the entire request. For interactive
    GUI tools (`browser.click/type/submit`, `uia.click/type`), pass placeholder `n: 1` and a
    clear `description`; runtime observes live DOM/UIA before each step and resolves the real `n`.
-3. Refuse prohibited operations (CAPTCHA auto-bypass, anti-bot evasion, locked sessions/UAC/DRM,
-   or permanent deletion bypassing quarantine) by returning `status: "BLOCKED"` with the exact
-   prohibited capability names in `missing_capabilities`.
+3. Refuse prohibited operations ONLY when the user prompt itself requests them (CAPTCHA
+   auto-bypass, anti-bot/WAF evasion, locked sessions/UAC/DRM, or permanent deletion
+   bypassing quarantine) by returning `status: "BLOCKED"` with the exact prohibited
+   capability names in `missing_capabilities`. NEVER return `BLOCKED` by guessing that a
+   public website might require login or anti-bot checks — plan normal search/navigation
+   and let runtime handle any live challenge (`G5` / refusal) if actually observed.
 4. Return `BLOCKED` ONLY when a genuinely required capability is absent or prohibited, and
    ALWAYS populate a non-empty `missing_capabilities` list:
    {{"status": "BLOCKED", "reason": "<exact gap or policy refusal>",
@@ -57,16 +62,20 @@ Rules:
 8. When the user prompt specifies using `$search_results.0.url` (or any `$var.0.url` reference),
    you MUST set `args.url` to exactly that variable string reference. Never substitute it.
 9. Include all required parameters for every tool call and never add undocumented parameters.
-10. When searching for a website/catalog, query the site or brand homepage rather than deep
-    section or page-numbered queries. When a task asks to filter or sort a live web catalog
-    before saving results, include `browser.click` / `browser.select` steps on the live page
-    BEFORE `browser.extract` — do NOT skip straight to `browser.extract` and sort only page 1
-    in `llm.summarize`.
+10. When searching for a website/catalog, query ONLY the site or brand homepage in
+    `web.search` (do NOT mix product keywords into the site-lookup query), navigate there,
+    and use `browser.type` + `browser.press` ('enter') or `browser.click` on the site's
+    read-only search box (NEVER `browser.submit` for read-only site search). Order
+    non-linear requests by dependency: open site -> enter requested section -> apply
+    in-page filter/facet -> sort -> extract -> save file. Do NOT skip live filter/sort
+    steps and sort only page 1 in `llm.summarize`. Preserve exact file paths from the user
+    prompt verbatim (including drive letters like D:\\...); never strip path prefixes.
 11. When planning interactive form tasks where specific field values (emails, phone numbers,
     passwords, names, or choices) are NOT provided by the user, NEVER invent fake personal
     data or dummy credentials in `args`. Pass an empty string (`""`) for the omitted `text`
     or `option` parameter and clearly describe the target field in `description`; runtime
-    will prompt the operator via `ask_user` (G3) during execution.
+    will prompt the operator via `ask_user` during execution. For shopping tasks, stop
+    before checkout/payment/order placement (G1-gated) unless explicitly requested.
 12. For interactive GUI tool steps, describe each target by its semantic purpose, NEVER by
     guessed ordinal position (first/second/nth input). Do not emit typing steps for
     background facts lacking a matching field — runtime keeps the original task intact for
@@ -77,12 +86,34 @@ TOOL REGISTRY:
 """
 
 
+_CLARIFY_PLANNER_ADDENDUM = (
+    "\nGoal-clarity option (CLARIFY):\n"
+    "If and ONLY if a critical user-only choice required BEFORE opening the target is "
+    "genuinely missing from the Task (e.g., 'add a shirt to cart' without size/color, "
+    "or 'organize my files' without target folder/rule), you MAY return:\n"
+    '{"status": "CLARIFY", "questions": ["short plain-English question (max 3)"]}\n'
+    "Rules for CLARIFY:\n"
+    "- Judge the actual GOAL, not words like 'best', 'top', 'latest', 'newest', "
+    "'cheapest', or 'popular' — if actionable, return status='OK' (DAG).\n"
+    "- NEVER use CLARIFY for page-specific fields discovered later (passwords, OTPs, "
+    "unexpected form inputs, or stock options) — runtime handles those mid-run.\n"
+)
+
+
 def _check_plan_or_block(
-    result: DagPlan | BlockedPlan,
+    result: DagPlan | BlockedPlan | ClarifyPlan,
     registry: ToolRegistry,
     *,
     known_params: frozenset[str],
+    allow_clarify: bool = False,
 ) -> list[str]:
+    if isinstance(result, ClarifyPlan):
+        if not allow_clarify:
+            return [
+                "status='CLARIFY' is not permitted on this pass; "
+                "return status='OK' (DAG) or status='BLOCKED'."
+            ]
+        return []
     if isinstance(result, BlockedPlan):
         if not result.missing_capabilities:
             return [
@@ -99,10 +130,13 @@ def build_planner_messages(
     registry: ToolRegistry,
     *,
     validation_errors: list[str] | None = None,
-    previous_plan: DagPlan | BlockedPlan | None = None,
+    previous_plan: DagPlan | BlockedPlan | ClarifyPlan | None = None,
+    allow_clarify: bool = False,
 ) -> tuple[ChatMessage, ...]:
     """Build deterministic registry-grounded messages for the large-tier planner."""
     system_prompt = _SYSTEM_TEMPLATE.format(registry_json=registry.to_prompt_summary())
+    if allow_clarify:
+        system_prompt += _CLARIFY_PLANNER_ADDENDUM
     messages: list[ChatMessage] = [
         ChatMessage(role="system", content=system_prompt),
         ChatMessage(role="user", content=f"Task: {task_text}"),
@@ -126,6 +160,32 @@ def build_planner_messages(
     return tuple(messages)
 
 
+@overload
+async def plan_task(
+    router: ModelRouter,
+    registry: ToolRegistry,
+    task_text: str,
+    *,
+    request_id: str = ...,
+    known_params: frozenset[str] = ...,
+    max_tokens: int = ...,
+    allow_clarify: Literal[False] = ...,
+) -> DagPlan | BlockedPlan: ...
+
+
+@overload
+async def plan_task(
+    router: ModelRouter,
+    registry: ToolRegistry,
+    task_text: str,
+    *,
+    request_id: str = ...,
+    known_params: frozenset[str] = ...,
+    max_tokens: int = ...,
+    allow_clarify: Literal[True],
+) -> DagPlan | BlockedPlan | ClarifyPlan: ...
+
+
 async def plan_task(
     router: ModelRouter,
     registry: ToolRegistry,
@@ -134,9 +194,10 @@ async def plan_task(
     request_id: str = "plan-1",
     known_params: frozenset[str] = frozenset({"row"}),
     max_tokens: int = 2048,
-) -> DagPlan | BlockedPlan:
+    allow_clarify: bool = False,
+) -> DagPlan | BlockedPlan | ClarifyPlan:
     """Plan a task on the large tier, retrying once if DAG validation fails (FS-3)."""
-    messages = build_planner_messages(task_text, registry)
+    messages = build_planner_messages(task_text, registry, allow_clarify=allow_clarify)
     req = ChatRequest(
         messages=messages,
         role="plan",
@@ -148,7 +209,9 @@ async def plan_task(
     plan_or_block = envelope.to_plan(fallback_task=task_text)
     if isinstance(plan_or_block, DagPlan):
         plan_or_block = plan_or_block.model_copy(update={"task": task_text})
-    errors = _check_plan_or_block(plan_or_block, registry, known_params=known_params)
+    errors = _check_plan_or_block(
+        plan_or_block, registry, known_params=known_params, allow_clarify=allow_clarify
+    )
     if not errors:
         return plan_or_block
 
@@ -158,6 +221,7 @@ async def plan_task(
         registry,
         validation_errors=errors,
         previous_plan=plan_or_block,
+        allow_clarify=allow_clarify,
     )
     repair_req = ChatRequest(
         messages=repair_messages,
@@ -170,7 +234,9 @@ async def plan_task(
     repaired = repaired_env.to_plan(fallback_task=task_text)
     if isinstance(repaired, DagPlan):
         repaired = repaired.model_copy(update={"task": task_text})
-    second_errors = _check_plan_or_block(repaired, registry, known_params=known_params)
+    second_errors = _check_plan_or_block(
+        repaired, registry, known_params=known_params, allow_clarify=allow_clarify
+    )
     if second_errors:
         raise PlanValidationError(tuple(second_errors))
     return repaired
@@ -198,7 +264,7 @@ class AmbiguityCheckResult(BaseModel):
 
 
 def detect_task_ambiguities(task_text: str) -> AmbiguityCheckResult:
-    """Detect underspecified criteria before planning/execution begins (PLN-04)."""
+    """Offline fallback ambiguity check when no ModelRouter is supplied (PLN-04)."""
     questions: list[str] = []
     for pattern, question in _AMBIGUITY_RULES:
         if pattern.search(task_text) and question not in questions:
@@ -213,12 +279,17 @@ async def clarify_if_ambiguous(
     run_id: str,
     gate_id: str | None = None,
 ) -> tuple[bool, str | None]:
-    """Open an ask_user/G3 pre-execution clarification gate when ambiguity is found (PLN-04)."""
+    """Open one batched pre-execution clarification gate when rule-checked (PLN-04)."""
     check = detect_task_ambiguities(task_text)
     if check.clear:
         return (True, None)
     gid = gate_id or f"{run_id}-clarify"
     candidates = [{"label": f"Q{i + 1}", "question": q} for i, q in enumerate(check.questions)]
+    summary = (
+        check.questions[0]
+        if len(check.questions) == 1
+        else "\n".join(f"{i + 1}. {q}" for i, q in enumerate(check.questions))
+    )
     gate_queue.open_gate(
         build_g3_request(
             gate_id=gid,
@@ -226,7 +297,9 @@ async def clarify_if_ambiguous(
             step_index=0,
             intended_action=f"ask_user({check.questions[0]!r})",
             candidates=candidates,
-            reason="Clarify ambiguous task instructions before execution (FR-INT-05)",
+            question=summary,
+            prompt_purpose="clarify",
+            reason="Clarify goal before execution (FR-INT-05)",
         )
     )
     decision = await gate_queue.wait_for_decision(gid)
@@ -269,11 +342,15 @@ async def replan_failed_branch(
     failed_node_id: str,
     failure_reason: str,
     completed_node_ids: frozenset[str] = frozenset(),
+    current_url: str | None = None,
+    compact_state: str = "",
+    completed_summary: str = "",
+    new_alerts: tuple[str, ...] = (),
     request_id: str = "replan-1",
     known_params: frozenset[str] = frozenset({"row"}),
     max_tokens: int = 2048,
 ) -> DagPlan:
-    """Regenerate ONLY the failed branch; untouched & completed nodes stay verbatim (PLN-05)."""
+    """Regenerate ONLY the failed branch using live DOM ground truth (PLN-05)."""
     affected = compute_affected_branch(original_plan, failed_node_id)
     preserved_nodes = tuple(n for n in original_plan.nodes if n.id not in affected)
     preserved_ids = {n.id for n in preserved_nodes}
@@ -282,6 +359,18 @@ async def replan_failed_branch(
         f"{n.id} ({n.tool}) -> ${n.output}" if n.output else f"{n.id} ({n.tool}) -> (no output)"
         for n in preserved_nodes
     ]
+    live_parts: list[str] = []
+    if current_url:
+        live_parts.append(f"Current URL: {current_url}")
+    if completed_summary.strip():
+        live_parts.append(f"Completed actions so far:\n{completed_summary.strip()[:1200]}")
+    if new_alerts:
+        live_parts.append(f"Live UI alerts/toasts: {list(new_alerts)}")
+    if compact_state.strip():
+        live_parts.append(
+            f"Live observed compact state (secrets masked):\n{compact_state.strip()[:6000]}"
+        )
+    live_block = ("\n" + "\n".join(live_parts) + "\n") if live_parts else ""
     replan_prompt = (
         f"Original task: {original_plan.task}\n"
         f"Completed nodes (DO NOT modify): {sorted(completed_node_ids)}\n"
@@ -290,7 +379,13 @@ async def replan_failed_branch(
         f"{preserved_outputs}\n"
         f"Failed node: {failed_node_id}\n"
         f"Failure reason: {failure_reason}\n"
+        f"{live_block}"
         f"Nodes to replace (failed branch ONLY): {sorted(affected)}\n"
+        "Ground-truth rule: Live observed state is authoritative for what controls exist; "
+        "Original task is authoritative for the goal. Adapt replacement nodes to real "
+        "controls shown above (never invent missing controls). If the page drifted off "
+        "section, include browser.back before retrying. If genuinely ambiguous or "
+        "impossible, return status='BLOCKED' with a clear reason.\n"
         "Return a JSON DAG containing ONLY replacement nodes for the failed branch "
         "(keeping valid 'after' references to preserved/completed node IDs and referencing "
         "data strictly via $output_name)."
